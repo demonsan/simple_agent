@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+# test and runtime state dirs
+.state/
+.test-state/
+tmp-state/
+*.db
+*.db-wal
+*.db-shm
+# runtime state-dir lock (a SQLite file) and its pid note; narrower than a blanket *.lock
+daemon.lock
+daemon.lock-*
+daemon.pid

@@ -1,0 +1,23 @@
+{
+  "name": "simple-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SuperAgent control plane for ATOMLowering (M1: domain core, sqlite store, effects queue)",
+  "engines": {
+    "node": ">=24.10.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}
