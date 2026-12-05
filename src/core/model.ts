@@ -51,6 +51,8 @@ export interface Mandate {
   readonly pathScopes: readonly string[];
   readonly allowedActions: readonly string[];
   readonly stopConditions: readonly string[];
+  /** Repos a human's own words named in the creating request: the only thing that opens a `mandate_only` repo. */
+  readonly humanNamedRepos?: readonly string[];
 }
 
 export interface Attention {

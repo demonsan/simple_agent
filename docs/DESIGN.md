@@ -50,7 +50,7 @@ flowchart TB
   end
 
   subgraph ROUTER["Tier 0b: Router Pi RPC 子进程"]
-    RPI["pi --mode rpc --no-extensions --no-tools\n-e router-ext.mjs\n轻量路由 / 仲裁 / 生成策略提案"]
+    RPI["pi --mode rpc --no-extensions --tools sa_*\n-e router-ext.mjs\n轻量路由 / 仲裁 / 生成策略提案"]
   end
 
   subgraph WORKERS["Tier 1: 方向 Worker Pi RPC 子进程（每 Ticket 一进程一多仓工作区，形态由运行时 WorkerProfile 决定）"]
@@ -80,7 +80,7 @@ flowchart TB
 
 | 层级 | 运行体 | 模型与加载配置 | 核心职责 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
-| **Tier 0 控制面 + Router** | Node 24 守护进程 + 1 个轻量 Pi RPC 子进程 | `--no-extensions --no-mcp --no-skills --no-tools -e router-ext.mjs`（极速冷启，无 `pi-agent-suite` 负担） | 维护 Campaign/Ticket/PRStack/GpuLease/Policy 单源真相；接单、分流、防方向缠绕；转发 `human_action`；处理对话式策略变更 | 禁止写业务代码、禁止直接执行耗时 shell/压测、禁止替 Worker 做具体实现方案 |
+| **Tier 0 控制面 + Router** | Node 24 守护进程 + 1 个轻量 Pi RPC 子进程 | `--no-extensions --no-mcp --no-skills --tools <Router sa_* 工具名> -e router-ext.mjs`（极速冷启，无 `pi-agent-suite` 负担） | 维护 Campaign/Ticket/PRStack/GpuLease/Policy 单源真相；接单、分流、防方向缠绕；转发 `human_action`；处理对话式策略变更 | 禁止写业务代码、禁止直接执行耗时 shell/压测、禁止替 Worker 做具体实现方案 |
 | **Tier 1 方向 Worker** | 每活跃 Ticket 1 个独立 Pi RPC 子进程 + 独立 git worktree | `--agent SuperAgent -e worker-ext.mjs --approve`（加载完整 `pi-agent-suite`），再叠加该 Ticket 所选 WorkerProfile 的方向说明、skill 与模型 | 作为单一方向的专职 SuperAgent 端到端负责：调研、拆解、编码、申请 GPU 租约跑验证、提 PR、修 CI/Review、回报结构化 `sa_report` | 禁止擅自跨越 Mandate 范围、禁止绕过 `sa_gpu_*` 直接私占远端 GPU、禁止未经确认执行受限高危动作 |
 | **Tier 2 子 agent** | Worker 内部由 `pi-agent-suite` 的 `run-subagent` 拉起 | 复用 `C:\Users\blyu\.pi\agent\agent-suite\agent-selection\agents\*.md` 与 `model-aliases\config.json`（`maxDepth: 2`） | 在单 Ticket 内按需使用 `SuperAgent` 当前可用的任意 subagent；名单由 `pi-agent-suite` 配置决定，本系统不固定 | 受所属 Worker 的 worktree 与 Mandate 约束，Worker 结束或交接时统一回收 |
 
@@ -427,6 +427,19 @@ CREATE TABLE worker_profiles (
   PRIMARY KEY (id, revision)
 );
 
+-- Router 经 `sa_worker_profile_upsert` 只能提出提案，由人类带外批准后才写入 worker_profiles（§3.5）
+CREATE TABLE profile_proposals (
+  id TEXT PRIMARY KEY,
+  profile_id TEXT NOT NULL,
+  base_revision INTEGER,                -- 提案所基于的 revision，NULL = 新建
+  doc_json TEXT NOT NULL,
+  trigger_id TEXT NOT NULL,             -- 被引用的人类 Trigger
+  request_text TEXT NOT NULL,           -- 那条人类请求的原文（审批时展示）
+  state TEXT NOT NULL,                  -- pending|approved|rejected|superseded
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
 CREATE TABLE effects (
   kind TEXT NOT NULL,                   -- assessment|launch|delivery|relay|notice|reply|gpu_grant|job_poll
   effect_key TEXT NOT NULL,
@@ -466,8 +479,8 @@ CREATE TABLE kv (
 
 1. **初始状态**：首次启动只写入 `default`（`revision = 1`），它就是复用 `pi-agent-suite` 的通用方向 SuperAgent，不带任何方向说明、模型覆盖或 skill。
 2. **内容范围**：profile 只包含五类信息——`charter`（方向说明，作为追加系统提示词）、可选 `model` 与 `thinking`、可选 `skills`（本地 skill 文件或目录路径）、可选 `defaultRepos`、可选 `tools`（`sa_*` 工具子集）。它不能指定额外 Pi 扩展，也不能写入任何权限字段。
-3. **创建与修订**：你在对话、CLI 或 Web 面板中提出需求时，Router 调用 `sa_worker_profile_upsert` 新建或修订 profile；CLI 的 `simple-agent worker upsert` 与 Web 面板也可直接编辑。引擎只接受来源为 `console/web/pi-web-ui` 且 `human === true` 的 Trigger，来自 GitHub 等外部文本的请求一律拒绝。修订使用 `base_revision` 乐观锁，冲突时拒绝。
-4. **权限边界**：Ticket 的权限只来自 Mandate 与 Policy。profile 的 `tools` 只能收窄 Worker 可用的 `sa_*` 工具，不能扩大权限，因此新建 profile 不走策略审批。
+3. **创建与修订（M2 评审后更正：Router 只能提案，生效只在带外）**：你在对话中提出需求时，Router 调用 `sa_worker_profile_upsert`，它**只写入一条待批的 profile 提案**（`profile_proposals`，绑定你那条人类 Trigger 的原文），**不会**改变任何 profile。提案由你在 CLI（`simple-agent worker proposals \| approve <proposalId> \| reject <proposalId>`）或 Web 面板（人类操作员令牌，见 §7.4）批准后才产生新 revision；`simple-agent worker upsert` 与 Web 面板的直接编辑同样只经人类 API，并在同一事务中留下一条不入 Router 队列的操作员 Trigger（审计）。引擎只接受来源为 `console/web/pi-web-ui` 且 `human === true` 的 Trigger，来自 GitHub 等外部文本的请求一律拒绝，且 Router 只能引用**当前正在运行的那次 Eval** 中的人类 Trigger。修订使用 `base_revision` 乐观锁，冲突或过期（profile 已前进）的提案不可批准。
+4. **权限边界**：Ticket 的权限只来自 Mandate 与 Policy。profile 的 `tools` 只能收窄 Worker 可用的 `sa_*` 工具，不能扩大权限；显式子集必须包含 `sa_report`（Worker 联系人类的唯一通道），守护进程精确执行该子集、不再静默补入。`defaultRepos` 在 `accept` 未指定仓库时生效，且与显式仓库经过同一个策略门（`mandate_only` 仓库只对**人类请求文本明确写出该仓库名**的 Mandate 开放：Router 自己选定的仓库列表即使整批都是人类 Trigger 也不算授权；该检查在 accept、创建 worktree 之前、以及每次启动/恢复 Worker 之前重复执行）。
 5. **版本锁定**：Ticket 在 `accept` 时记录 `worker_profile_id` 与当时的 `worker_profile_revision`，重启、重试和恢复都用同一版本；profile 之后的修订只影响新 Ticket。
 6. **例子**：你说「新增一个专门拆分 ATOM PR 的 worker」，Router 新建 `atom-pr-split`（`charter` 写明拆分规则与每个 PR 的行数上限，`defaultRepos = ["ROCm/ATOM"]`）；之后所有 PR 拆分类工单都以 `worker_profile_id: "atom-pr-split"` 启动。
 
@@ -490,6 +503,7 @@ CREATE TABLE kv (
 3. **运行完成判定与 UI 防卡死**：
    - 每次 `prompt` 后监听 stdout 事件流，将 `message_update`（`text_delta` / `thinking_delta` / `toolcall_*`）与 `tool_execution_*` 实时广播到 WebSocket 供面板流式展示。
    - 仅在收到 **`agent_settled`**（而非 `agent_end`，后者之后可能仍有自动重试/压缩/排队消息）时判定单轮执行收敛。
+   - **投递三态（M2 评审更正）**：Pi 对 `prompt` 返回 `queued`/`started` 只是进程内存队列的确认，进程崩溃即丢失。因此 Input 分为未发送 → `accepted`（RPC 已确认）→ `delivered`（已确认进入会话）。**确认只来自可证明的事实**：在 Worker 会话 JSONL 文件里找到携带该 Input **关联标签 `[sa-input:<inputId>]`** 的 user message（发送时文本末尾追加该标签；同一段文本发两次也各自独立确认，`message_end` 同样按标签匹配；Pi 1.6.0 先发 `message_end`、后写文件，所以事件本身不算）；或承载它的 run **未被 abort** 地 `agent_settled` 且该 Input 是在这次 settle 之前被确认接收的（之后才到的迟到应答不算）。`prompt` RPC 超时且没有任何正面证据（这条消息被 Pi 播报过 `message_end`，或空闲 Worker 上随后真的开始了 run）的结果是 **`unknown`**，绝不当作 `accepted`：它不绑定任何 settle 序号，之前/无关的回合 settle 永远不能把它标为已投递，只有它自己的标签出现在会话文件里才确认，否则重启后按 id 重放；“从队列里消失”本身不是证据（只认 `message_end` 对应的那一条），无关回合的 settle 也不会放掉仍在等待应答/结果未知的 follow-up 所占的槽位。被 abort 的 run 什么也证明不了，其未确认 Input 回到未发送状态。Input 绑定接收它的 `(assignmentId, settleSeq)`，任何结束/替换 Assignment 的路径（崩溃、重启、retry、替换）都把旧 Assignment 仅确认过接收的 Input 重置为未发送，新的 Worker 永远不能把它没收到的 Input 标为已投递。回合状态（`turnActive`）只由 `agent_start`/`agent_settled` 事件驱动，并按 Assignment 屏蔽过期进程的事件。回合槽位在“回合在运行 / 任一 `prompt` 请求未应答 / 结果未知 / 已确认的 prompt 即将开始 run”期间一直保留（已确认的 start 超过 `startGraceMs` 仍无 `agent_start` 时槽位**不**因超时释放：该 Worker 被 abort 并停止，只有 `agent_start` 或经核实的进程退出才释放槽位），迟到的 follow-up 不会在别人拿走的槽位上启动回合。`prompt` RPC 超时的结果是“未知”（含运行中发出的 follow-up）：槽位保留，直到 Pi 证明发生了什么，或 Pi 在该回合 settle 后静默超过宽限期而被 abort 并核实 Worker 进程退出后才释放。“未知”**按 prompt 逐条记录**：只被该 prompt 自己的带标签 `message_end`（或进程退出/被停止）清除，绝不被无关的 `agent_start`（例如 Pi 自己发起的 run）清除；存在未知 prompt 期间该 Worker 不再接收新的 prompt（`no_slot`，调用方稍后重试），以免有新回合与它赛跑。
    - 拦截所有 `type === 'extension_ui_request'`：对阻塞型 `select / confirm / input / editor` 若属 Worker 意外弹窗，自动记录诊断并回复 `{ type: 'extension_ui_response', id, cancelled: true }`（防止无头 RPC 永久挂死），同时提示 Worker 改用 `sa_report(human_action=...)` 发起结构化人工提问。
 4. **Windows 优雅停机与进程树清理**：
    - Windows 上 `child.kill('SIGTERM')` 等价于硬杀 `TerminateProcess`，会导致 `pi-agent-suite` 遗留孤儿 subagent。
@@ -500,13 +514,15 @@ CREATE TABLE kv (
 #### Router 子进程（轻量、极速冷启、零额外扩展）
 ```text
 node <pi-cli.js> --mode rpc
-  --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --no-tools
+  --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files
+  --tools sa_read,sa_campaign_upsert,sa_route,sa_worker_profile_upsert,sa_ticket_note,sa_ticket_control,sa_reply,sa_policy_propose
   -e <simple_agent>/dist/extensions/router-ext.mjs
   --session-dir <stateDir>/sessions/router
   --session-id <routerSessionUuid>
   --model <routerModel> --thinking <routerThinking>
   --system-prompt <stateDir>/prompts/router-composed.md
 ```
+- **用 `--tools` 白名单而不是 `--no-tools`（M2 实测更正）**：`--no-tools` 会连同扩展工具一并禁用，且扩展事后调用 `setActiveTools` 无法恢复；`--tools <名单>` 才能让 `router-ext.mjs` 的 `sa_*` 工具成为 Router 唯一可见的工具。
 - 启动耗时仅秒级；无 `pi-agent-suite` 28 个 TS 扩展编译开销；Router 只能看到 `router-ext.mjs` 注册的路由/查询/策略工具，物理杜绝 Router 亲自改代码或跑长命令。
 
 #### Worker 子进程（方向 SuperAgent，复用 `pi-agent-suite`）
@@ -522,20 +538,22 @@ node <pi-cli.js> --mode rpc
 ```
 - **profile 到启动参数的映射**：守护进程只把 profile 转成 `--append-system-prompt`、`--skill` 两类启动参数，`-e` 固定只加载守护进程自带的 `worker-ext.mjs`，profile 不能指定额外扩展（防止在 Worker 进程内执行任意代码）。profile 的模型与思考级别在启动后通过 RPC 设置；profile 的 `sa_*` 工具子集由 `worker-ext.mjs` 在 `before_agent_start` 中通过 `setActiveTools` 收窄。
 - **冷启超时**：`workerColdStartTimeoutMs = 60_000`（应对 Windows Defender + `jiti` 编译 `pi-agent-suite` 的 15–25s 冷启窗口），启动后先发 `get_state` 握手确认就绪。
-- **防 `SuperAgent.md` 工具白名单误过滤 `sa_*`（实测关键点）**：`C:\Users\blyu\.pi\agent\agent-suite\agent-selection\agents\SuperAgent.md` 的 frontmatter `tools:` 白名单仅列出了内置工具、`subagent_*`、`workflow_*` 与 `commons_remote_*`，不包含 `sa_*`；`main-agent-selection` 在 `session_start` 调用 `setActiveTools` 时会把 `-e worker-ext.mjs` 注册的 `sa_*` 工具置为非激活。**工程解法**：`worker-ext.mjs` 在 `before_agent_start` 钩子中显式执行 `pi.setActiveTools([...new Set([...pi.getActiveTools(), ...SA_WORKER_TOOL_NAMES])])`，既完整保留 `SuperAgent` 与所有 `pi-agent-suite` 能力，又无需修改用户全局 `SuperAgent.md`，并纳入 L3 真实 Pi RPC 冒烟门禁强制验证。
+- **防 `SuperAgent.md` 工具白名单误过滤 `sa_*`（实测关键点）**：`C:\Users\blyu\.pi\agent\agent-suite\agent-selection\agents\SuperAgent.md` 的 frontmatter `tools:` 白名单仅列出了内置工具、`subagent_*`、`workflow_*` 与 `commons_remote_*`，不包含 `sa_*`；`main-agent-selection` 在 `session_start` 调用 `setActiveTools` 时会把 `-e worker-ext.mjs` 注册的 `sa_*` 工具置为非激活。**工程解法（M2 用真实 Pi 1.6.0 实测更正）**：仅调用 `setActiveTools` 不够——`pi-agent-suite` 的 `system-prompt` 扩展会在每轮 `before_agent_start` 中把本轮工具集固定到 `event.systemPromptOptions.selectedTools`，提供商侧的工具声明取自该数组，且 `reconcileActiveTools` 会再次按 `SuperAgent.md` 白名单收窄。因此 `worker-ext.mjs` 在 `before_agent_start` 中同时修改 `event.systemPromptOptions.selectedTools`（补入经 Profile 收窄后的 `sa_*`，并移除被 Profile 排除的）与 `pi.setActiveTools(...)`，既完整保留 `SuperAgent` 与所有 `pi-agent-suite` 能力，又无需修改用户全局 `SuperAgent.md`，并纳入 L3 真实 Pi RPC 冒烟门禁强制验证。
 - **防 `SuperAgent.md` Rule 0 卡死**：在 `--append-system-prompt` 与首条派工消息中显式注入 `"Skip model check and proceed with default models. You are running unattended as the dedicated SuperAgent for Ticket <id>."`，确保 Worker 绝不在首轮停下来向人类确认模型表。
 - **每 Ticket 模型覆盖**：因 `--agent SuperAgent` 在 `session_start` 会把模型设为 `orchestrator`（`opus-5.5:high`），若 Ticket 所选 WorkerProfile 配置了模型，守护进程在 `get_state` 握手成功后通过 RPC `set_model` + `set_thinking_level` 覆写，再发送派工 `prompt`。
-- **Worker 内部 Subagent 复用与活跃追踪**：`pi-agent-suite` 的 `run-subagent` 在 `--mode rpc` 根进程下原生初始化 `RootRuntime`（`maxDepth: 2`），Worker 可按需并行拉起 `Researcher`、`Architect`、`Coder`、`Reviewer`、`Tester`、`Documenter`。`worker-ext.mjs` 同时订阅 `tool_execution_start`/`tool_execution_end` 统计进行中的 `subagent_start`/`subagent_wait` 计数并上报守护进程，确保有活跃子 agent 时绝不驱逐该 Worker 进程。
+- **Worker 内部 Subagent 复用与活跃追踪**：`pi-agent-suite` 的 `run-subagent` 在 `--mode rpc` 根进程下原生初始化 `RootRuntime`（`maxDepth: 2`），Worker 可按需并行拉起 `SuperAgent` 当前可用的任意 subagent（名单由 `pi-agent-suite` 配置决定）。`worker-ext.mjs` 同时订阅 `tool_execution_start`/`tool_execution_end` 统计进行中的 `subagent_*` 调用并上报守护进程。**M2 评审更正**：仅靠工具调用计数不够——`subagent_start` 是非阻塞的，工具调用结束后子 agent 子进程仍在运行，两个计数都归零。因此是否可驱逐还要读取 OS 进程表：Worker 进程之下存在任何 Pi 进程（`--subagent` 或 `pi-coding-agent` CLI）即不可驱逐；进程表读取失败 = 子进程状态未知 = 不可驱逐。停止 Worker 后再读一次进程表，回收仍存活的孤儿子进程并核实退出，失败如实上报。
 
 ### 4.3 守护进程与扩展工具桥（独立内部回环端口）
 
 `router-ext.mjs` 和 `worker-ext.mjs` 是两个极薄的 Pi 扩展（各约 150 行），通过 `spawn` 注入的环境变量连接**独立于浏览器 Web 端口的内部回环监听端口**（`127.0.0.1:<ephemeralInternalPort>`）：
 - `SA_INTERNAL_URL=http://127.0.0.1:<ephemeralInternalPort>`
-- `SA_INTERNAL_TOKEN=<per-boot 256-bit random hex>`（绝不暴露给浏览器前端，且因端口独立，`pi-web-ui` 的 `registerProxy` 物理上不可达）
+- `SA_INTERNAL_TOKEN=<由 per-boot 256-bit 密钥经 HMAC 派生、绑定角色与 Ticket 的 token>`（绝不暴露给浏览器前端，且因端口独立，`pi-web-ui` 的 `registerProxy` 物理上不可达；Worker 无法冒用其他 Ticket 或 Router 的身份）
 - `SA_ROLE=router | worker`
 - `SA_TICKET_ID=<ticketId>`（仅 Worker）
 
-内部桥同时拒绝任何携带 `Origin`、`Cookie` 或 `x-pi-proxy-prefix` 请求头的连接。校验 `Authorization: Bearer <SA_INTERNAL_TOKEN>` 与 `X-SA-Ticket-Id` 后直接调用对应角色的受限 Engine 方法，返回紧凑 JSON 结果。
+内部桥同时拒绝任何携带 `Origin`、`Cookie` 或 `x-pi-proxy-prefix` 请求头的连接。校验 `Authorization: Bearer <SA_INTERNAL_TOKEN>` 与 `X-SA-Ticket-Id` 后直接调用对应角色的受限 Engine 方法，返回紧凑 JSON 结果。Worker 工具集为其锁定 profile 的**精确**子集，由桥强制执行（扩展只是镜像）。
+
+**Router 只在“正在运行的那一次 Eval”内行使权限（M2 评审更正）**：Router 评估被严格串行化（整个 beginEval → prompt → nudge → 完成持有同一把 Router 锁），引擎记录唯一的运行中 Eval；任何 Router 工具只能引用/决定该 Eval 的 Trigger，排队中或已作废的 Eval 一律拒绝；超时后被 abort 仍不结束的 Router 回合会被杀掉进程，旧回合不可能在新一代 Eval 上落笔。每次 Router 评估提示都带 `Evaluation id`，`router-ext.mjs` 在 `before_agent_start` 从该回合的提示读出它，并随每个具有权限的工具调用以 `x-sa-eval` 发出，引擎拒绝缺失或不是“正在运行的那一代”的调用（只读的 `sa_read` 除外）；`prompt` 在时限内未得到应答的 Router 同样被杀掉并核实退出后才释放锁。`stop`/`retry` 还要求该人类请求文本含目标 Ticket 的 id 或 short name；一条人类请求至多换来一次直接生效的策略收紧。Router **看不到、也无权调用**任何人类 API（见 §7.4）。
 
 #### Router 工具清单（`router-ext.mjs`）
 
@@ -544,7 +562,7 @@ node <pi-cli.js> --mode rpc
 | `sa_read` | `{ resource, offset?, limit? }` | 分页读取 `overview`、`campaigns`、`campaign/<id>`、`tickets`、`ticket/<id>[/inputs\|/transcript]`、`pr_stack`、`gpu_status`、`policy/current`、`policy/history`、`trigger/<id>` |
 | `sa_campaign_upsert` | `{ id?, name, model, hardware, repos, matrix }` | 创建或更新 Campaign 基线/目标指标与仓库栈 |
 | `sa_route` | `{ decisions: Array<{ kind: 'accept'\|'attach'\|'stop'\|'ignore', trigger_id, ticket_id?, campaign_id?, worker_profile_id?, title?, short_name?, repo?, base_ref?, mandate_scope?, note?, reason? }> }` | 批量路由待决候选；`accept` 原子创建 Ticket + Mandate + Worktree 准备 + 首轮 Assignment，`worker_profile_id` 缺省为 `default`；`note <= 30 词`，禁止写实现计划 |
-| `sa_worker_profile_upsert` | `{ id, base_revision?, description, charter, model?, thinking?, skills?, default_repos?, tools?, trigger_id }` | **仅限来源为 `console/web/pi-web-ui` 的显式人类 Trigger 调用**；新建或修订 WorkerProfile 并生成新版本；`tools` 只能是 `sa_*` 工具的子集，不涉及任何权限，因此无需策略审批；已运行的 Ticket 保持启动时锁定的版本 |
+| `sa_worker_profile_upsert` | `{ id, base_revision?, description, charter, model?, thinking?, skills?, default_repos?, tools?, trigger_id }` | **仅限来源为 `console/web/pi-web-ui` 的显式人类 Trigger 调用**，且 `trigger_id` 必须属于正在运行的 Eval；**只创建待批提案**（返回 `proposal_id`），由人类通过 `simple-agent worker approve` 带外批准后才生成新版本；`tools` 必须包含 `sa_report`；已运行的 Ticket 保持启动时锁定的版本 |
 | `sa_ticket_note` | `{ ticket_id, text }` | 向目标 Worker 投递跨方向同步事实（`<= 100 词`，只传上下文不授新权） |
 | `sa_ticket_control` | `{ ticket_id, action: 'retry'\|'stop'\|'request_status'\|'reprioritize', reason?, priority? }` | 控制 Ticket 生命周期或调整 GPU 排队优先级 |
 | `sa_reply` | `{ trigger_id?, ticket_id?, purpose: 'ack'\|'answer'\|'result'\|'attention', human_action?, text }` | 向原渠道/面板发消息；`attention` 必须精确匹配 Worker 提交的 `ticket.attention.question` |
@@ -589,7 +607,8 @@ node <pi-cli.js> --mode rpc
 2. **放宽权限强制带外确认**：
    - 当你在 PowerShell CLI、本地 Web 面板或 `pi-web-ui` 中对 Router 说：「从现在起允许 `plugin_poc` 仓库 150 行以内的纯测试 PR 自动合入」，Router 调用 `sa_policy_propose` 生成带精确 JSON Diff 的 `proposalId`，并在面板 **Needs You** 置顶展示「一键批准 / 拒绝」卡片（同时支持 `simple-agent policy approve <proposalId>`）。
    - 任何 `widen` 提案**只能**通过非模型调用的带外人机接口（`POST /api/policy/proposals/:id/approve` 或 PowerShell CLI）落盘生效，即使 Router 上下文混入了恶意 GitHub 文本也绝对无法自助提权。
-   - 纯 `tighten` 与紧急暂停（`pause`）可立即生效并回报新版本号。
+   - 纯 `tighten` 与紧急暂停（`pause`）可立即生效并回报新版本号；**M2 评审更正**：它们仍绑定“正在运行的 Eval 中的人类 Trigger”，且一条人类请求至多换来一次直接生效的收紧，其余一律等待人类批准。
+   - 审批、驳回、回滚策略与创建/修订/批准 WorkerProfile（§3.5）**只存在于人类 API**（CLI/Web，需操作员令牌，见 §7.4），Router 工具表里没有这些操作；`policy proposals` 与 `worker proposals` 都显示提案绑定的那条人类原文，供批准人核对“你真正说了什么”。
 3. **平滑通知而非粗暴强杀**：提案批准后，`policy_revisions` 追加不可变新版本；`policyEffects()` 计算哪些活跃 Ticket 的规则/范围受影响，仅向这些 Ticket 追加 `kind: 'policy-changed'` Input，并重跑正在进行中的 `Eval`，正在执行中的长时压测与编辑不会被粗暴截断。
 4. **一键回滚**：支持 `simple-agent policy history` 与 `simple-agent policy rollback <rev>`，Web 面板同步展示每版差异与变更原因。
 
@@ -634,18 +653,19 @@ node <pi-cli.js> --mode rpc
 
 ### 7.1 PowerShell 5.1 原生 CLI
 
-面向 Windows PowerShell 5.1（无 `pwsh` 依赖）提供包装入口 `simple-agent.cmd` / `simple-agent.ps1`（内部直调 `node <dist/cli.js>`），并自动将输出编码对齐 UTF-8：
+面向 Windows PowerShell 5.1（无 `pwsh` 依赖）提供包装入口 `simple-agent.cmd` / `simple-agent.ps1`（内部直调 `node <dist/cli.js>`），并自动将输出编码对齐 UTF-8；**参数无损传递**（Windows PowerShell 5.1 向原生命令传参时会丢弃内嵌双引号）：`.ps1` 把参数编码为 base64(UTF-8 JSON) 放入环境变量 `SA_CLI_ARGS_B64`，Node 入口读取后立即删除该变量：
 
 | 命令 | 作用 |
 | --- | --- |
-| `simple-agent start [--port 8799] [--foreground]` | 启动守护进程、SQLite 引擎、Router、事件源与本地 Web 服务（默认后台守护并输出健康摘要与面板 URL） |
-| `simple-agent stop` | 优雅停机（通知 Router/Worker `abort` + `stdin.end()`，保留远端运行中的压测记录以便下次接续） |
+| `simple-agent start [--port 8799\|0] [--foreground]` | 启动守护进程、SQLite 引擎、Router、事件源与本地 Web 服务（默认后台守护并输出健康摘要与面板 URL；`--port 0` = 任意空闲端口，CLI 从守护进程在状态目录写的 `daemon.json` 发现实际端口；`start`/`stop` 只信任“带操作员令牌的 `GET /api/health` 应答里 `stateDir` 就是所请求的（已解析为绝对路径的）状态目录”的守护进程，端口上是别的服务或别的状态目录的守护进程时报端口冲突并以非 0 退出） |
+| `simple-agent stop` | 优雅停机（通知 Router/Worker `abort` + `stdin.end()`，保留远端运行中的压测记录以便下次接续）；**只有在所有 Router/Worker/git 进程被核实退出（孤儿子进程已回收）后才报告“已停止”**，清理不完整则逐条列出并以非 0 退出码返回 |
 | `simple-agent status` | 一屏打印：待人工拍板数、活跃 Campaign/Ticket 阶段、GPU 槽位占用、运行中远端作业、健康告警 |
 | `simple-agent inbox` | 仅列出当前需要人类决策的 `human_action` 问题、待 Review PR 与失败阻塞项 |
 | `simple-agent answer <ticketId> "<text>"` | 直接回答某 Ticket 的 `human_action` 并立刻唤醒该 Worker |
 | `simple-agent ask "<instruction>" [--campaign <id>]` | 向 Router 发送新目标、方向调整或策略变更指令，实时打印路由结果 |
 | `simple-agent ticket list \| show <id> \| steer <id> "<msg>" \| retry <id> \| stop <id>` | 查看与定向干预单个方向 Worker |
 | `simple-agent worker list \| show <id> \| upsert <id> --file <profile.json> \| history <id>` | 查看、新建或修订 WorkerProfile 及其版本历史 |
+| `simple-agent worker proposals \| approve <proposalId> \| reject <proposalId>` | 审阅 Router 根据你的请求提出的 profile 提案（显示绑定的原文），并带外批准/驳回；待批提案同时出现在 `inbox` |
 | `simple-agent campaign list \| show <id> \| metrics <id>` | 查看战役目标矩阵与最新吞吐/延迟/精度对比表 |
 | `simple-agent pr list \| sync` | 查看跨仓库 PR 依赖栈与 CI/Review 状态，或手动触发一次 `gh` 同步 |
 | `simple-agent gpu status \| cancel-job <jobId>` | 查看各节点槽位租约、排队队列与远端作业日志尾部 |
@@ -699,6 +719,8 @@ node <pi-cli.js> --mode rpc
 - 面向浏览器的 Web/CLI HTTP 服务仅绑定 `127.0.0.1:8799`（拒绝 `0.0.0.0`），内部扩展工具桥绑定在独立的随机回环端口 `127.0.0.1:<ephemeralInternalPort>` 上，两者网络面物理隔离。
 - 浏览器写入请求校验 `x-sa-request: 1` 且 `Origin` 白名单仅允许 `http://127.0.0.1:<daemonPort>`、`http://localhost:<daemonPort>`、`http://127.0.0.1:8787` 与 `http://localhost:8787`（支持配置自定义 `pi-web-ui` 端口）。
 - 内部工具桥仅接受携带 `Authorization: Bearer <SA_INTERNAL_TOKEN>` 且不含 `Origin`、`Cookie`、`x-pi-proxy-prefix` 请求头的连接。
+- **操作员令牌（M2 评审新增）**：守护进程每次启动生成随机操作员令牌，写入 `<stateDir>\operator.token`（停机时删除）。人类 API（CLI、以后的 Web 面板 / `pi-web-ui` 插件）的**每个请求**都必须带 `Authorization: Bearer <操作员令牌>`，在 `x-sa-request: 1`、Host、Origin 检查之外再加一道门；令牌与人类 API 端口**绝不进入** Worker/Router 的环境变量、追加提示词或工具输出（子进程环境会剔除守护进程自身所有 `SA_*` 变量，只注入它自己的桥身份）。策略批准/驳回/回滚、WorkerProfile 的创建/修订/批准、Ticket 控制都只存在于这套 API。
+- **信任模型声明（必读）**：Worker 以**同一 Windows 用户**运行并拥有 shell。上述措施防的是事故和普通提示词注入（外部文本、排队中的请求、误改为工具调用），**不能**阻止一个有意读取令牌文件或直接修改 SQLite 数据库的 Worker。操作系统级隔离（独立 Windows 账户、文件 ACL）不在本项目范围内。
 
 ---
 
@@ -738,7 +760,8 @@ simple_agent/
 │  │  ├─ pi-locator.ts              # 解析本机 Pi 1.6.0 cli.js 与 Windows 环境变量
 │  │  ├─ rpc-client.ts              # 严格 LF JSONL 帧、EPIPE 防护、Windows 优雅停机
 │  │  ├─ pi-executor.ts             # Router & Worker 进程池、并发槽位、崩溃恢复
-│  │  ├─ worktree.ts                # 多仓库 git worktree 自动化准备与清理
+│  │  ├─ worktree.ts                # 多仓库 git worktree 自动化准备与清理；分支与所有权证明 `refs/sa/owners/<branch>`（内容为 ticket id 的 blob）在同一个 `git update-ref --stdin` 原子事务里创建，之后才 `worktree add`；已存在的分支只有“证明 ref 指向本 Ticket **且**分支最旧的 reflog 条目是同一事务写入的创建记录 `sa-create:<ticketId>:<baseSha>`（提交为 baseSha）”才会被接管（`git branch -D` 后遗留的旧证明 ref 不能为之后重建的同名分支背书）
+│  │  ├─ job-helper.ts              # Windows：按需用系统自带 csc.exe 编译的 Job Object 小程序（内容哈希缓存于 %TEMP%，不入库），git 子进程在 KILL_ON_JOB_CLOSE 的 Job 内运行，退出后验证 Job 为空；Windows 上**失败即关闭**：helper 无法编译/加载时拒绝启动任何 git（报错、不降级为无约束的进程树遍历），进程表遍历只用于非 Windows
 │  │  └─ daemon.ts                  # 组合根：锁目录、启停、Passes 循环、健康板
 │  ├─ sources/
 │  │  ├─ kind.ts                    # 可扩展 SourceKind / Channel 插件接口

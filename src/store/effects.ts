@@ -1,4 +1,4 @@
-import type { Store } from './sqlite';
+import type { Store, Tx } from './sqlite';
 
 /** Thrown by a handler to defer an effect without counting a failure. A non-finite or negative delay is a bug: it is recorded as a failure. */
 export class Later extends Error {
@@ -82,11 +82,17 @@ export class EffectQueue {
 
   /** Inserts or replaces (same kind+key): new payload, `generation + 1`, attempts reset, keeps queue position unless new. */
   enqueue(kind: string, key: string, payload: unknown, dueAt = this.now()): void {
+    this.store.atomic((tx) => this.enqueueIn(tx, kind, key, payload, dueAt));
+  }
+
+  /** `enqueue` inside the caller's transaction: no nested `Store.atomic`, one commit for state and effect. */
+  enqueueIn(tx: Tx, kind: string, key: string, payload: unknown, dueAt = this.now()): void {
     if (typeof kind !== 'string' || kind === '' || typeof key !== 'string' || key === '') {
       throw new TypeError('effect kind and key must be non-empty strings');
     }
     if (!Number.isFinite(dueAt)) throw new RangeError('effect dueAt must be finite');
-    this.store.atomic(({ db }) => {
+    {
+      const { db } = tx;
       const existing = db
         .prepare('SELECT seq FROM effects WHERE kind = ? AND effect_key = ?')
         .get(kind, key) as { seq: number } | undefined;
@@ -104,7 +110,7 @@ export class EffectQueue {
         ).run(kind, key, next, JSON.stringify(payload), dueAt);
       }
       if (this.opts.onEnqueued) this.store.afterCommit(this.opts.onEnqueued);
-    });
+    }
   }
 
   pending(): Effect[] {

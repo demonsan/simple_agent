@@ -30,6 +30,8 @@ export interface MandateInput {
   pathScopes?: readonly string[];
   allowedActions?: readonly string[];
   stopConditions?: readonly string[];
+  /** Repos whose name a human wrote in the request that created the ticket (what opens a `mandate_only` repo). */
+  humanNamedRepos?: readonly string[];
 }
 
 /** Detached, deeply frozen Mandate. */
@@ -41,6 +43,7 @@ export function createMandate(m: MandateInput): Mandate {
     pathScopes: [...(m.pathScopes ?? [])],
     allowedActions: [...(m.allowedActions ?? [])],
     stopConditions: [...(m.stopConditions ?? [])],
+    ...(m.humanNamedRepos !== undefined ? { humanNamedRepos: [...m.humanNamedRepos] } : {}),
   });
 }
 

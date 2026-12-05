@@ -1,6 +1,7 @@
 /**
  * Ordered, append-only migrations (DESIGN.md §3.4). `PRAGMA user_version` tracks the applied count.
- * M1 has one initial migration: no database of this project has been deployed before it.
+ * Still a single initial migration at M2: no database of this project has been deployed yet, so M2 adjusted it
+ * in place (decision eval id, proposal target/digest columns) instead of appending one.
  */
 export const MIGRATIONS: readonly string[] = [
   `
@@ -32,6 +33,7 @@ CREATE TABLE threads (
 CREATE TABLE decisions (
   id TEXT PRIMARY KEY,
   thread_key TEXT NOT NULL,
+  eval_id TEXT NOT NULL,
   kind TEXT NOT NULL,
   trigger_ids_json TEXT NOT NULL,
   policy_version TEXT NOT NULL,
@@ -164,6 +166,8 @@ CREATE TABLE policy_proposals (
   base_revision INTEGER NOT NULL,
   classification TEXT NOT NULL,
   patch_json TEXT NOT NULL,
+  target_json TEXT NOT NULL,
+  target_digest TEXT NOT NULL,
   diff_summary TEXT NOT NULL,
   reason TEXT NOT NULL,
   trigger_id TEXT NOT NULL,
@@ -181,6 +185,19 @@ CREATE TABLE worker_profiles (
   trigger_id TEXT,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (id, revision)
+);
+
+-- A Router-made profile change is only a proposal until a person approves it out-of-band (DESIGN.md §3.5).
+CREATE TABLE profile_proposals (
+  id TEXT PRIMARY KEY,
+  profile_id TEXT NOT NULL,
+  base_revision INTEGER,
+  doc_json TEXT NOT NULL,
+  trigger_id TEXT NOT NULL,
+  request_text TEXT NOT NULL,
+  state TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
 );
 
 CREATE TABLE effects (

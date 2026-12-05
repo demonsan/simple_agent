@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "SuperAgent control plane for ATOMLowering (M1: domain core, sqlite store, effects queue)",
+  "description": "SuperAgent control plane for ATOMLowering (M2: engine, Pi RPC executor, tool bridge, worktrees, daemon and PowerShell CLI)",
   "engines": {
     "node": ">=24.10.0"
   },

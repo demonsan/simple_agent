@@ -1,6 +1,6 @@
 import { deepFreeze } from '../core/immutable';
 import type { GpuLease } from '../core/gpu-leases';
-import type { Store } from './sqlite';
+import type { Store, Tx } from './sqlite';
 
 // Persistence of GpuLease rows (DESIGN.md §3.4 gpu_leases). Every field of a lease in any state
 // (queued seq/ttl, releasing reason/release id/runs, per-run clean observations, override audit, heartbeat)
@@ -35,7 +35,12 @@ interface LeaseRow {
 const nul = <T>(v: T | undefined): T | null => (v === undefined ? null : v);
 
 export function saveLease(store: Store, l: GpuLease): void {
-  store.atomic((tx) => {
+  store.atomic((tx) => saveLeaseTx(tx, l));
+}
+
+/** The same write inside the caller's transaction (no nested `Store.atomic`). */
+export function saveLeaseTx(tx: Tx, l: GpuLease): void {
+  {
     tx.db
       .prepare(
         `INSERT INTO gpu_leases (id, seq, target_id, slot_name, gpus_json, ticket_id, priority, state, purpose,
@@ -77,7 +82,7 @@ export function saveLease(store: Store, l: GpuLease): void {
         JSON.stringify(l.cleanChecks),
         l.override === undefined ? null : JSON.stringify(l.override),
       );
-  });
+  }
 }
 
 export function loadLeases(store: Store): GpuLease[] {

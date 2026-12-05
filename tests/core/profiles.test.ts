@@ -70,6 +70,19 @@ describe('WorkerProfile registry', () => {
     ).toThrow(ProfileError);
   });
 
+  it('a tools subset must list sa_report: the exact subset is enforced, nothing is added silently', () => {
+    expect(() =>
+      upsertProfile(seedProfiles(1), { id: 'mute', doc: { ...doc, tools: ['sa_read'] }, trigger: human(), changedBy: 'a', now: 2 }),
+    ).toThrow(/tools must include sa_report/);
+    expect(WorkerProfileDocSchema.safeParse({ ...doc, tools: ['sa_read'] }).success).toBe(false);
+    expect(WorkerProfileDocSchema.safeParse({ ...doc, tools: ['sa_report'] }).success).toBe(true);
+    expect(WorkerProfileDocSchema.safeParse(doc).success).toBe(true); // no subset = all tools
+  });
+
+  it('the id "proposals" is reserved for the people API route', () => {
+    expect(() => upsertProfile(seedProfiles(1), { id: 'proposals', doc, trigger: human(), changedBy: 'a', now: 2 })).toThrow(/invalid profile id/);
+  });
+
   it('accepts a tools subset of the Worker sa_* tools', () => {
     const { revision } = upsertProfile(seedProfiles(1), {
       id: 'ro',
@@ -101,9 +114,9 @@ describe('WorkerProfile registry', () => {
   });
 
   it('a locked revision cannot change in place: tools, skills, defaultRepos and the seed are frozen', () => {
-    const input = { ...doc, skills: ['./skills/a'], tools: ['sa_read'] as string[] };
+    const input = { ...doc, skills: ['./skills/a'], tools: ['sa_read', 'sa_report'] as string[] };
     const { registry, revision } = upsertProfile(seedProfiles(1), { id: 'p', doc: input, trigger: human(), changedBy: 'a', now: 2 });
-    expect(() => (revision.doc.tools as string[]).push('sa_report')).toThrow(TypeError);
+    expect(() => (revision.doc.tools as string[]).push('sa_ack')).toThrow(TypeError);
     expect(() => (revision.doc.skills as string[]).push('./evil')).toThrow(TypeError);
     expect(() => (revision.doc.defaultRepos as string[]).push('x/y')).toThrow(TypeError);
     expect(() => ((revision.doc as { charter: string }).charter = 'x')).toThrow(TypeError);
@@ -111,7 +124,7 @@ describe('WorkerProfile registry', () => {
     // the caller's own input object is detached from the stored revision
     input.tools.push('sa_job_submit');
     input.skills.push('./later');
-    expect(getProfile(registry, 'p').doc.tools).toEqual(['sa_read']);
+    expect(getProfile(registry, 'p').doc.tools).toEqual(['sa_read', 'sa_report']);
     expect(getProfile(registry, 'p').doc.skills).toEqual(['./skills/a']);
     // seed
     const seed = seedProfiles(1);
