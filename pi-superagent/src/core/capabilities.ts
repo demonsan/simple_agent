@@ -3,7 +3,8 @@ import type { AgentBudget, AgentNode, Capabilities, WorkspaceMode } from "./mode
 const WORKSPACE_RANK: Record<WorkspaceMode, number> = {
   none: 0,
   shared_ro: 1,
-  isolated_worktree: 2
+  inherit_parent: 2,
+  isolated_worktree: 3
 };
 
 export interface AttenuationResult {

@@ -567,7 +567,44 @@ export class SuperAgentOrchestrator implements ToolHost {
     let workspace = undefined;
     let leaseRepoRoot: string | undefined;
 
-    if (req.workspacePath && capabilities.workspaceMode !== "none") {
+    // Collect ancestor IDs so a Team Lead can delegate sub-scopes inside its own worktree
+    // to child subagents without colliding with its own parent lease (siblings still block each other!).
+    const ancestorIds: string[] = [];
+    let cursor: AgentNode | undefined = parent;
+    while (cursor) {
+      ancestorIds.push(cursor.id);
+      cursor = cursor.parentId ? this.store.getAgent(cursor.parentId) : undefined;
+    }
+
+    if (capabilities.workspaceMode === "inherit_parent") {
+      if (!parent.workspace) {
+        return {
+          ok: false,
+          error: `Parent agent ${parent.id} has no workspace to inherit for workspaceMode='inherit_parent'.`
+        };
+      }
+      leaseRepoRoot = parent.workspace.repoRoot ?? parent.workspace.sourcePath;
+      if (scopePatterns.length > 0) {
+        const activeLeases = this.store.listActiveScopeLeases(leaseRepoRoot);
+        const conflictReport = detectScopeConflicts(
+          leaseRepoRoot,
+          scopePatterns,
+          "write",
+          activeLeases,
+          ancestorIds
+        );
+        if (conflictReport.hasWriteConflict) {
+          return {
+            ok: false,
+            conflictReport,
+            error: `Write scope conflict detected in ${leaseRepoRoot} with active agent(s): ${conflictReport.blockingConflicts
+              .map((c) => `${c.lease.agentId} (${c.existingPattern})`)
+              .join(", ")}`
+          };
+        }
+      }
+      workspace = { ...parent.workspace };
+    } else if (req.workspacePath && capabilities.workspaceMode !== "none") {
       const resolvedPath = path.resolve(req.workspacePath);
       const repoRoot = (await detectGitRepoRoot(resolvedPath)) ?? resolvedPath;
       leaseRepoRoot = repoRoot;

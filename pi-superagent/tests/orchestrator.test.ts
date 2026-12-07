@@ -166,16 +166,44 @@ describe("SuperAgentOrchestrator end-to-end", () => {
     expect(conflicting.ok).toBe(false);
     expect(conflicting.conflictReport?.hasWriteConflict).toBe(true);
 
-    // 3. Dynamic recursive expansion: Team A spawns its own ad-hoc Subagent
+    // 3. Dynamic recursive expansion: Team A spawns its own in-worktree subagent team via inherit_parent
     const subA = await orch.spawnAgent(teamA.agent!.id, {
-      name: "ISA Analyzer",
-      systemPrompt: "Analyze VGPR usage",
-      task: "Count VGPR spills",
+      name: "Tile Coder",
+      systemPrompt: "Optimize tile kernel",
+      task: "Edit tile.hip",
       lifecycle: "ticket",
-      capabilities: { tools: ["read", "bash"], workspaceMode: "none" }
+      workspaceMode: "inherit_parent",
+      scopePatterns: ["kernels/gemm/tile.hip"],
+      capabilities: { tools: ["read", "edit", "bash"], workspaceMode: "inherit_parent" }
     });
     expect(subA.ok).toBe(true);
     expect(subA.agent?.depth).toBe(2);
+    expect(subA.agent?.workspace?.workingDir).toBe(teamA.agent?.workspace?.workingDir);
+
+    // Disjoint sibling inside the same worktree succeeds in parallel
+    const subA2 = await orch.spawnAgent(teamA.agent!.id, {
+      name: "Epilogue Coder",
+      systemPrompt: "Optimize epilogue kernel",
+      task: "Edit epilogue.hip",
+      lifecycle: "ticket",
+      workspaceMode: "inherit_parent",
+      scopePatterns: ["kernels/gemm/epilogue.hip"],
+      capabilities: { tools: ["read", "edit", "bash"], workspaceMode: "inherit_parent" }
+    });
+    expect(subA2.ok).toBe(true);
+    expect(subA2.agent?.workspace?.workingDir).toBe(teamA.agent?.workspace?.workingDir);
+
+    // Overlapping sibling write inside the same worktree is blocked
+    const conflictingSibling = await orch.spawnAgent(teamA.agent!.id, {
+      name: "Duplicate Tile Coder",
+      systemPrompt: "Also edit tile.hip",
+      task: "Edit tile.hip",
+      workspaceMode: "inherit_parent",
+      scopePatterns: ["kernels/gemm/tile.hip"],
+      capabilities: { tools: ["read", "edit"], workspaceMode: "inherit_parent" }
+    });
+    expect(conflictingSibling.ok).toBe(false);
+    expect(conflictingSibling.conflictReport?.hasWriteConflict).toBe(true);
 
     await orch.waitForIdle();
 

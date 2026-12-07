@@ -53,6 +53,10 @@ pi mcp add commons_remote \
   --description "Collection of everyday utilities—research, web search, time zones, calculations, and more."
 pi mcp list
 
+# 2.6 （可选）复用外部 Pi packages / skills（如 pi-agent-suite）
+# 通过 `pi install <package>` 安装到 ~/.pi/agent/settings.json 后，pi-superagent 的每个 AgentNode 会自动加载其 skills 与工具；
+# 队内小 Team 统一通过 `sa_spawn_agent(..., workspaceMode: "inherit_parent")` 拉起，以便全部纳管到 /tree、@agent_id 与 Scope Lease。
+
 # 3. 安装全局快捷命令 ~/.local/bin/pi-superagent（可选）
 mkdir -p ~/.local/bin
 cat << 'EOF' > ~/.local/bin/pi-superagent

@@ -1,4 +1,4 @@
-export type WorkspaceMode = "none" | "shared_ro" | "isolated_worktree";
+export type WorkspaceMode = "none" | "shared_ro" | "inherit_parent" | "isolated_worktree";
 
 export type AgentLifecycle = "always_on" | "ticket" | "ephemeral";
 

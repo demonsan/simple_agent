@@ -108,15 +108,18 @@ export function detectScopeConflicts(
   requestedPatterns: string[],
   mode: "write" | "read",
   activeLeases: ScopeLease[],
-  excludeAgentId?: string
+  excludeAgentIds?: string | string[]
 ): ScopeConflictReport {
   const canonicalRoot = path.resolve(repoRoot);
+  const excluded = new Set(
+    Array.isArray(excludeAgentIds) ? excludeAgentIds : excludeAgentIds ? [excludeAgentIds] : []
+  );
   const blockingConflicts: ConflictDetail[] = [];
   const advisoryOverlaps: ConflictDetail[] = [];
 
   for (const lease of activeLeases) {
     if (!lease.active) continue;
-    if (excludeAgentId && lease.agentId === excludeAgentId) continue;
+    if (excluded.has(lease.agentId)) continue;
     if (path.resolve(lease.repoRoot) !== canonicalRoot) continue;
 
     for (const reqPat of requestedPatterns) {

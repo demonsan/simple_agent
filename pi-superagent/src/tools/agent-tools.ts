@@ -407,7 +407,12 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
             Type.String({ description: "Dynamic local directory or git repo path for this agent." })
           ),
           workspaceMode: Type.Optional(
-            Type.Union([Type.Literal("none"), Type.Literal("shared_ro"), Type.Literal("isolated_worktree")])
+            Type.Union([
+              Type.Literal("none"),
+              Type.Literal("shared_ro"),
+              Type.Literal("inherit_parent"),
+              Type.Literal("isolated_worktree")
+            ])
           ),
           baseRef: Type.Optional(Type.String({ description: "Git base ref/branch for isolated_worktree." })),
           scopePatterns: Type.Optional(
@@ -425,7 +430,12 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
               additionalExtensionPaths: Type.Optional(Type.Array(Type.String())),
               tools: Type.Optional(Type.Array(Type.String())),
               workspaceMode: Type.Optional(
-                Type.Union([Type.Literal("none"), Type.Literal("shared_ro"), Type.Literal("isolated_worktree")])
+                Type.Union([
+                  Type.Literal("none"),
+                  Type.Literal("shared_ro"),
+                  Type.Literal("inherit_parent"),
+                  Type.Literal("isolated_worktree")
+                ])
               )
             })
           ),
@@ -550,7 +560,12 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
               additionalExtensionPaths: Type.Optional(Type.Array(Type.String())),
               tools: Type.Optional(Type.Array(Type.String())),
               workspaceMode: Type.Optional(
-                Type.Union([Type.Literal("none"), Type.Literal("shared_ro"), Type.Literal("isolated_worktree")])
+                Type.Union([
+                  Type.Literal("none"),
+                  Type.Literal("shared_ro"),
+                  Type.Literal("inherit_parent"),
+                  Type.Literal("isolated_worktree")
+                ])
               )
             })
           ),
