@@ -3,6 +3,8 @@
 Dynamic, extensible **Always-On SuperAgent & Agent Team** orchestrator built on **Pi Runtime** (`@earendil-works/pi-coding-agent`), inspired by [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) and Anthropic's [*Building always-on agents*](https://claude.com/resources/articles/building-always-on-agents).
 
 > This package lives independently under `pi-superagent/` on branch `feat/pi-superagent` and does not modify the existing PowerShell implementation on `main`.
+>
+> **One-click setup (Agent or Human)**: see [`SETUP.md`](./SETUP.md).
 
 ## Core Capabilities
 
@@ -25,7 +27,7 @@ Dynamic, extensible **Always-On SuperAgent & Agent Team** orchestrator built on 
 - **Always-On Primitives (Single-Writer SQLite via `node:sqlite`)**:
   - Event Inbox (priority + deduplication + crash recovery)
   - Timers (`follow_up` and recurring `schedule`)
-  - Layered Memory (`instructions.md`, `knowledge/*.md`, per-agent `progress.md`, and `experiments.jsonl` ledger)
+  - Claude-style 5-Layer Memory (`instructions.md`, `user_notes/*.md + INDEX`, `knowledge/*.md + INDEX`, `tasks/<id>.md + INDEX`, recent `past_messages` injection, anti-pollution write boundaries, `experiments.jsonl` ledger, and background **Dreaming** via `/dream` or `sa_memory_dream`)
   - Deferred Tool Call Approvals (`sa_request_approval` suspends only the requesting agent without blocking parallel teams)
   - Low-noise Outbox
 
@@ -53,4 +55,5 @@ npm start -- --sim-image <your-sim-docker-image>
 - `/policy [instructions]` — view or broadcast global policy rules
 - `/sim [docker_image]` — view or set default CPU simulation Docker image
 - `/ledger [limit]` — inspect recent simulation/optimization experiment records
-- `/memory` — inspect persistent user instructions & knowledge topics
+- `/memory [section]` — inspect 5-layer memory (`instructions|notes|knowledge|tasks|past`)
+- `/dream [focus]` — trigger background Dreaming memory curation & synthesis

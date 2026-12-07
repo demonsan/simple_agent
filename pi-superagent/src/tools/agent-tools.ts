@@ -101,8 +101,23 @@ export interface ToolHost {
   ): TimerRecord;
   cancelTimer(timerId: string): boolean;
   updatePolicy(agentId: string, instructions: string): Promise<{ version: number; notifiedAgents: number }>;
-  readMemory(agentId: string, section: "instructions" | "progress" | "knowledge", topic?: string): string;
-  writeMemory(agentId: string, section: "instructions" | "progress" | "knowledge", content: string, topic?: string): string;
+  readMemory(
+    agentId: string,
+    section: "instructions" | "user_notes" | "progress" | "knowledge" | "tasks",
+    topic?: string
+  ): string;
+  writeMemory(
+    agentId: string,
+    section: "instructions" | "user_notes" | "progress" | "knowledge",
+    content: string,
+    topic?: string
+  ): { ok: boolean; key?: string; error?: string };
+  deleteMemory(
+    agentId: string,
+    section: "user_notes" | "knowledge",
+    topic: string
+  ): { ok: boolean; deleted?: boolean; error?: string };
+  triggerDream(requesterId: string, focus?: string): Promise<{ ok: boolean; dreamerAgentId?: string; error?: string }>;
   appendExperiment(
     agentId: string,
     input: {
@@ -249,14 +264,19 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
     pi.registerTool({
       name: "sa_memory_read",
       label: "Read Memory",
-      description: "Read layered always-on memory: global instructions, this agent's progress.md, or a knowledge topic.",
+      description:
+        "Read Claude-style 5-layer always-on memory: global instructions, user_notes, knowledge, own progress, or any task progress file (omit topic to list the summary index).",
       parameters: Type.Object({
         section: Type.Union([
           Type.Literal("instructions"),
+          Type.Literal("user_notes"),
           Type.Literal("progress"),
-          Type.Literal("knowledge")
+          Type.Literal("knowledge"),
+          Type.Literal("tasks")
         ]),
-        topic: Type.Optional(Type.String({ description: "Required when section is 'knowledge' (omit to list topics)." }))
+        topic: Type.Optional(
+          Type.String({ description: "Slug/topic for user_notes, knowledge, or agentId for tasks (omit to read index)." })
+        )
       }),
       execute: async (_id, params) => {
         const content = host.readMemory(node.id, params.section, params.topic);
@@ -267,21 +287,51 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
     pi.registerTool({
       name: "sa_memory_write",
       label: "Write Memory",
-      description: "Persist progress checkpoints or curated knowledge across runs and compactions.",
+      description:
+        "Persist progress checkpoints, curated knowledge, or (if authorized) user_notes/instructions across runs and compactions.",
       parameters: Type.Object({
         section: Type.Union([
           Type.Literal("instructions"),
+          Type.Literal("user_notes"),
           Type.Literal("progress"),
           Type.Literal("knowledge")
         ]),
         content: Type.String(),
-        topic: Type.Optional(Type.String({ description: "Required when section is 'knowledge'." }))
+        topic: Type.Optional(Type.String({ description: "Required when section is 'user_notes' or 'knowledge'." }))
       }),
       execute: async (_id, params) => {
-        const key = host.writeMemory(node.id, params.section, params.content, params.topic);
-        return jsonResult({ ok: true, key });
+        const res = host.writeMemory(node.id, params.section, params.content, params.topic);
+        return jsonResult(res);
       }
     });
+
+    pi.registerTool({
+      name: "sa_memory_delete",
+      label: "Delete Outdated Memory",
+      description: "Delete an obsolete user_notes or knowledge entry during curation/dreaming (requires write permission).",
+      parameters: Type.Object({
+        section: Type.Union([Type.Literal("user_notes"), Type.Literal("knowledge")]),
+        topic: Type.String()
+      }),
+      execute: async (_id, params) => {
+        return jsonResult(host.deleteMemory(node.id, params.section, params.topic));
+      }
+    });
+
+    if (caps.canSpawnSub || caps.canUpdatePolicy) {
+      pi.registerTool({
+        name: "sa_memory_dream",
+        label: "Trigger Memory Dreaming",
+        description:
+          "Spawn a background Dreamer agent to review recent sessions, task progress, and experiments.jsonl, then curate/deduplicate user_notes and knowledge.",
+        parameters: Type.Object({
+          focus: Type.Optional(Type.String({ description: "Optional focus area for memory consolidation." }))
+        }),
+        execute: async (_id, params) => {
+          return jsonResult(await host.triggerDream(node.id, params.focus));
+        }
+      });
+    }
 
     pi.registerTool({
       name: "sa_ledger_append",

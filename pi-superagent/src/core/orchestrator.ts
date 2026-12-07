@@ -21,7 +21,7 @@ import {
   type TimerRecord
 } from "./model.js";
 import { BlueprintRegistry } from "./registry.js";
-import { MemoryStore } from "../memory/memory.js";
+import { canWriteMemorySection, MemoryStore, type MemorySection } from "../memory/memory.js";
 import { detectGitRepoRoot, runDockerSim, WorktreeManager } from "../resources/worktree.js";
 import type { AgentSessionAdapter, SessionAdapterFactory } from "../runtime/session-adapter.js";
 import { SuperAgentStore } from "../store/sqlite.js";
@@ -339,9 +339,13 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (existing) return existing;
 
     const policy = this.store.getLatestPolicy();
-    const instructions = this.memory.readInstructions().trim();
-    const progress = this.memory.readAgentProgress(node.id).trim();
-    const topics = this.memory.listKnowledgeTopics();
+    const isOrchestrator = node.parentId === null || node.capabilities.canSpawnSub || node.capabilities.canRoute;
+    const pastMessages = isOrchestrator ? this.store.listRecentDeliveredOutbox(8) : [];
+    const memoryContext = this.memory.buildContextPrompt({
+      agentId: node.id,
+      isOrchestrator,
+      pastMessages
+    });
 
     const envBanner = [
       `## Runtime Identity`,
@@ -355,9 +359,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       node.scopePatterns.length > 0 ? `- Write Scopes: ${node.scopePatterns.join(", ")}` : undefined,
       this.defaultSimImage ? `- Default CPU Sim Docker Image: ${this.defaultSimImage}` : undefined,
       policy.instructions ? `\n## Global Policy (v${policy.version})\n${policy.instructions}` : undefined,
-      instructions ? `\n## Persistent User Instructions\n${instructions}` : undefined,
-      topics.length > 0 ? `\n## Available Knowledge Topics (use sa_memory_read)\n${topics.join(", ")}` : undefined,
-      progress ? `\n## Saved Progress Checkpoint\n${progress}` : undefined
+      memoryContext ? `\n${memoryContext}` : undefined
     ]
       .filter(Boolean)
       .join("\n");
@@ -993,29 +995,132 @@ export class SuperAgentOrchestrator implements ToolHost {
     return { version: doc.version, notifiedAgents: active.length };
   }
 
-  readMemory(agentId: string, section: "instructions" | "progress" | "knowledge", topic?: string): string {
+  readMemory(
+    agentId: string,
+    section: "instructions" | "user_notes" | "progress" | "knowledge" | "tasks",
+    topic?: string
+  ): string {
     if (section === "instructions") return this.memory.readInstructions();
     if (section === "progress") return this.memory.readAgentProgress(agentId);
-    if (!topic) return this.memory.listKnowledgeTopics().join("\n");
+    if (section === "user_notes") {
+      if (!topic) {
+        return this.memory
+          .listUserNotes()
+          .map((e) => `- ${e.slug}: ${e.summary}`)
+          .join("\n");
+      }
+      return this.memory.readUserNote(topic) ?? "";
+    }
+    if (section === "tasks") {
+      if (!topic) {
+        return this.memory
+          .listTaskProgressEntries()
+          .map((e) => `- ${e.slug}: ${e.summary}`)
+          .join("\n");
+      }
+      return this.memory.readAgentProgress(topic);
+    }
+    if (!topic) {
+      return this.memory
+        .listKnowledgeEntries()
+        .map((e) => `- ${e.slug}: ${e.summary}`)
+        .join("\n");
+    }
     return this.memory.readKnowledge(topic) ?? "";
   }
 
   writeMemory(
     agentId: string,
-    section: "instructions" | "progress" | "knowledge",
+    section: "instructions" | "user_notes" | "progress" | "knowledge",
     content: string,
     topic?: string
-  ): string {
+  ): { ok: boolean; key?: string; error?: string } {
+    const node = this.store.getAgent(agentId);
+    if (node) {
+      const check = canWriteMemorySection(node, section as MemorySection);
+      if (!check.ok) {
+        return { ok: false, error: check.reason };
+      }
+    }
     if (section === "instructions") {
       this.memory.writeInstructions(content);
-      return "instructions.md";
+      return { ok: true, key: "instructions.md" };
+    }
+    if (section === "user_notes") {
+      const saved = this.memory.writeUserNote(topic ?? "general", content);
+      return { ok: true, key: `user_notes/${saved}.md` };
     }
     if (section === "progress") {
       this.memory.writeAgentProgress(agentId, content);
-      return `agents/${agentId}/progress.md`;
+      return { ok: true, key: `tasks/${agentId}.md` };
     }
     const savedTopic = this.memory.writeKnowledge(topic ?? "general", content);
-    return `knowledge/${savedTopic}.md`;
+    return { ok: true, key: `knowledge/${savedTopic}.md` };
+  }
+
+  deleteMemory(
+    agentId: string,
+    section: "user_notes" | "knowledge",
+    topic: string
+  ): { ok: boolean; deleted?: boolean; error?: string } {
+    const node = this.store.getAgent(agentId);
+    if (node) {
+      const check = canWriteMemorySection(node, section);
+      if (!check.ok) {
+        return { ok: false, error: check.reason };
+      }
+    }
+    const deleted =
+      section === "user_notes"
+        ? this.memory.deleteUserNote(topic)
+        : this.memory.deleteKnowledge(topic);
+    return { ok: true, deleted };
+  }
+
+  async triggerDream(
+    requesterId: string,
+    focus?: string
+  ): Promise<{ ok: boolean; dreamerAgentId?: string; error?: string }> {
+    const parentId = this.store.getAgent(requesterId) ? requesterId : this.rootAgentId;
+    const digest = this.memory.buildDreamDigest(
+      this.store.listAgents(),
+      this.store.listRecentDeliveredOutbox(15)
+    );
+
+    const spawnRes = await this.spawnAgent(parentId, {
+      name: "Memory Dreamer",
+      lifecycle: "ephemeral",
+      systemPrompt: `You are the background Memory Dreamer.
+Review the provided digest of recent sessions, task progress, simulation experiments, and existing memory indices.
+Your job:
+1. Read relevant memory files via sa_memory_read where needed.
+2. Consolidate recurring patterns (especially verified simulation/kernel findings from experiments.jsonl) into crisp knowledge entries via sa_memory_write(section='knowledge').
+3. Capture stable user preferences/corrections in user_notes via sa_memory_write(section='user_notes').
+4. Delete stale or duplicate entries via sa_memory_delete.
+5. Keep every entry concise so the memory index stays lean. Call sa_report(kind='ready', summary='...') when finished.`,
+      task: `${focus ? `Focus: ${focus}\n\n` : ""}${digest}`,
+      capabilities: {
+        canSpawnSuper: false,
+        canSpawnSub: false,
+        canRoute: false,
+        canTalkHuman: false,
+        canRegisterBlueprint: false,
+        canUpdatePolicy: false,
+        allowDockerSim: false,
+        tools: ["read"],
+        workspaceMode: "none"
+      }
+    });
+
+    if (!spawnRes.ok || !spawnRes.agent) {
+      return { ok: false, error: spawnRes.error ?? "Failed to spawn Memory Dreamer." };
+    }
+
+    this.memory.appendDreamLog(
+      focus ? `Triggered dreaming (focus: ${focus})` : "Triggered dreaming curation run",
+      spawnRes.agent.id
+    );
+    return { ok: true, dreamerAgentId: spawnRes.agent.id };
   }
 
   async appendExperiment(

@@ -83,7 +83,8 @@ Commands:
   /policy [new instructions]      View or broadcast a global policy update to all active agents
   /sim [docker_image]             View or set default CPU simulation Docker image
   /ledger [limit]                 View recent kernel simulation/optimization experiments
-  /memory                         Show persistent instructions & knowledge topics
+  /memory [section]               Inspect memory (instructions|notes|knowledge|tasks|past)
+  /dream [focus]                  Trigger background Dreaming memory curation & synthesis
   /help                           Show this help
   /exit                           Gracefully shut down
 `);
@@ -228,10 +229,42 @@ async function main(): Promise<void> {
             );
           }
         }
-      } else if (line === "/memory") {
-        console.log(orchestrator.memory.readInstructions());
-        const topics = orchestrator.memory.listKnowledgeTopics();
-        console.log(`Knowledge topics: ${topics.length > 0 ? topics.join(", ") : "(none)"}`);
+      } else if (line === "/memory" || line.startsWith("/memory ")) {
+        const sub = line.slice(7).trim() || "all";
+        if (sub === "all" || sub === "instructions") {
+          console.log("=== Instructions ===");
+          console.log(orchestrator.memory.readInstructions().trim() || "(empty)");
+        }
+        if (sub === "all" || sub === "notes") {
+          const notes = orchestrator.memory.listUserNotes();
+          console.log("\n=== User Notes Index ===");
+          console.log(notes.length ? notes.map((n) => `- ${n.slug}: ${n.summary}`).join("\n") : "(none)");
+        }
+        if (sub === "all" || sub === "knowledge") {
+          const kb = orchestrator.memory.listKnowledgeEntries();
+          console.log("\n=== Knowledge Index ===");
+          console.log(kb.length ? kb.map((k) => `- ${k.slug}: ${k.summary}`).join("\n") : "(none)");
+        }
+        if (sub === "all" || sub === "tasks") {
+          const tasks = orchestrator.memory.listTaskProgressEntries();
+          console.log("\n=== Task Progress Index ===");
+          console.log(tasks.length ? tasks.map((t) => `- ${t.slug}: ${t.summary}`).join("\n") : "(none)");
+        }
+        if (sub === "past") {
+          const past = orchestrator.store.listRecentDeliveredOutbox(10);
+          console.log("=== Recent Delivered Outbox Messages ===");
+          console.log(
+            past.length
+              ? past.map((m) => `- [${m.createdAt}] (${m.level}) ${m.title}: ${m.body.slice(0, 120)}`).join("\n")
+              : "(none)"
+          );
+        }
+      } else if (line === "/dream" || line.startsWith("/dream ")) {
+        const focus = line.slice(6).trim() || undefined;
+        const res = await orchestrator.triggerDream("root", focus);
+        console.log(
+          res.ok ? `Dreaming started (agent ${res.dreamerAgentId}).` : `Error: ${res.error}`
+        );
       } else {
         const routed = await orchestrator.handleHumanInput(line);
         console.log(`→ queued to [${routed.routedTo}] (event ${routed.eventId})`);

@@ -405,6 +405,13 @@ export class SuperAgentStore {
       .run(JSON.stringify(msg), id);
   }
 
+  listRecentDeliveredOutbox(limit = 10): OutboxMessage[] {
+    const rows = this.db
+      .prepare("SELECT data FROM outbox WHERE status = 'delivered' ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as Array<{ data: string }>;
+    return rows.map((r) => JSON.parse(r.data) as OutboxMessage).reverse();
+  }
+
   // ---- Scope Leases ----
 
   saveScopeLease(lease: ScopeLease): void {
