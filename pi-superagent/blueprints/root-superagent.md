@@ -14,6 +14,7 @@ capabilities:
   canRegisterBlueprint: true
   canUpdatePolicy: true
   allowDockerSim: true
+  enableMcp: true
   tools:
     - read
     - grep

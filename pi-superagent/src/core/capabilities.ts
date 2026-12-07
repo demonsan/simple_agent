@@ -46,6 +46,16 @@ export function attenuateCapabilities(
   );
   const canUpdatePolicy = clampBool("canUpdatePolicy", requested.canUpdatePolicy, p.canUpdatePolicy);
   const allowDockerSim = clampBool("allowDockerSim", requested.allowDockerSim, p.allowDockerSim);
+  const parentMcp = p.enableMcp ?? true;
+  const enableMcp = clampBool("enableMcp", requested.enableMcp ?? parentMcp, parentMcp);
+
+  const additionalExtensionPaths = requested.additionalExtensionPaths
+    ? isRoot
+      ? Array.from(new Set(requested.additionalExtensionPaths))
+      : requested.additionalExtensionPaths.filter((ext) =>
+          (p.additionalExtensionPaths ?? []).includes(ext)
+        )
+    : p.additionalExtensionPaths;
 
   // Tools: root orchestrator intentionally doesn't hold edit/write itself so it stays a router,
   // but it is allowed to delegate coding tools to spawned teams when allowRootDelegation is true.
@@ -80,6 +90,8 @@ export function attenuateCapabilities(
       canRegisterBlueprint,
       canUpdatePolicy,
       allowDockerSim,
+      enableMcp,
+      additionalExtensionPaths,
       tools,
       workspaceMode
     },

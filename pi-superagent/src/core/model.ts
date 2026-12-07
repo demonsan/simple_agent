@@ -22,6 +22,10 @@ export interface Capabilities {
   canRegisterBlueprint: boolean;
   canUpdatePolicy: boolean;
   allowDockerSim: boolean;
+  /** Enable Pi MCP + codemode + tool_search extensions (defaults to true). */
+  enableMcp?: boolean;
+  /** Optional extra Pi extension paths (e.g. pi-agent-suite extensions). */
+  additionalExtensionPaths?: string[];
   /** Built-in Pi coding tools allowed for this node, e.g. ["read", "bash", "edit", "write", "grep", "find", "ls"] */
   tools: string[];
   workspaceMode: WorkspaceMode;

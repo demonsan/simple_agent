@@ -21,6 +21,7 @@ const DEFAULT_CAPABILITIES: Capabilities = {
   canRegisterBlueprint: false,
   canUpdatePolicy: false,
   allowDockerSim: true,
+  enableMcp: true,
   tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
   workspaceMode: "isolated_worktree"
 };

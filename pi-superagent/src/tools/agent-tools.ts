@@ -421,6 +421,8 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
               canTalkHuman: Type.Optional(Type.Boolean()),
               canRegisterBlueprint: Type.Optional(Type.Boolean()),
               allowDockerSim: Type.Optional(Type.Boolean()),
+              enableMcp: Type.Optional(Type.Boolean()),
+              additionalExtensionPaths: Type.Optional(Type.Array(Type.String())),
               tools: Type.Optional(Type.Array(Type.String())),
               workspaceMode: Type.Optional(
                 Type.Union([Type.Literal("none"), Type.Literal("shared_ro"), Type.Literal("isolated_worktree")])
@@ -544,6 +546,8 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
               canTalkHuman: Type.Optional(Type.Boolean()),
               canRegisterBlueprint: Type.Optional(Type.Boolean()),
               allowDockerSim: Type.Optional(Type.Boolean()),
+              enableMcp: Type.Optional(Type.Boolean()),
+              additionalExtensionPaths: Type.Optional(Type.Array(Type.String())),
               tools: Type.Optional(Type.Array(Type.String())),
               workspaceMode: Type.Optional(
                 Type.Union([Type.Literal("none"), Type.Literal("shared_ro"), Type.Literal("isolated_worktree")])

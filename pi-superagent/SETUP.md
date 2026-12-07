@@ -47,6 +47,12 @@ npm install --ignore-scripts
 npm run typecheck
 npm test
 
+# 2.5 配置默认 MCP Server（commons_remote，无需鉴权，提供 web_search / research / calculate / time 等工具）
+pi mcp add commons_remote \
+  --url https://mcp-platform.amd.com/mcp/commons_remote/ \
+  --description "Collection of everyday utilities—research, web search, time zones, calculations, and more."
+pi mcp list
+
 # 3. 安装全局快捷命令 ~/.local/bin/pi-superagent（可选）
 mkdir -p ~/.local/bin
 cat << 'EOF' > ~/.local/bin/pi-superagent
