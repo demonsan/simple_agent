@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Prefer Pi's bundled Node >=22 if available so node:sqlite & Pi SDK work even when system node is <22
+if [ -d "$HOME/.local/share/pi-node/current/bin" ]; then
+  export PATH="$HOME/.local/share/pi-node/current/bin:$PATH"
+fi
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+exec "$APP_DIR/node_modules/.bin/tsx" "$APP_DIR/src/cli/index.ts" "$@"
