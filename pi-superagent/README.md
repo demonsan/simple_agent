@@ -5,6 +5,7 @@ Dynamic, extensible **Always-On SuperAgent & Agent Team** orchestrator built on 
 > This package lives independently under `pi-superagent/` on branch `feat/pi-superagent` and does not modify the existing PowerShell implementation on `main`.
 >
 > **One-click setup (Agent or Human)**: see [`SETUP.md`](./SETUP.md).
+> **Ready-to-use Pi Skill (Pi + `pi-superagent` + AMD Gateway model registration)**: [`skills/pi-superagent-setup/SKILL.md`](./skills/pi-superagent-setup/SKILL.md) (copy into `~/.pi/agent/skills/` or hand directly to Pi / any coding agent).
 
 ## Core Capabilities
 

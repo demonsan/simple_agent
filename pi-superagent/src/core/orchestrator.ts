@@ -10,6 +10,7 @@ import { makeId, nowIso, slugify } from "./ids.js";
 import {
   isAgentActive,
   type AgentNode,
+  type AgentStatus,
   type ApprovalRequest,
   type Blueprint,
   type Capabilities,
@@ -23,7 +24,13 @@ import {
 import { BlueprintRegistry } from "./registry.js";
 import { canWriteMemorySection, MemoryStore, type MemorySection } from "../memory/memory.js";
 import { detectGitRepoRoot, runDockerSim, WorktreeManager } from "../resources/worktree.js";
-import type { AgentSessionAdapter, SessionAdapterFactory } from "../runtime/session-adapter.js";
+import type {
+  AgentSessionAdapter,
+  AgentToolActivityEvent,
+  AgentTraceEvent,
+  SessionAdapterFactory
+} from "../runtime/session-adapter.js";
+import { formatToolArgsSummary, replayTraceFromSessionFile } from "../runtime/trace.js";
 import { SuperAgentStore } from "../store/sqlite.js";
 import {
   createAgentToolsExtension,
@@ -31,6 +38,28 @@ import {
   type SpawnAgentResult,
   type ToolHost
 } from "../tools/agent-tools.js";
+
+const MAX_TRACE_EVENTS_PER_AGENT = 200;
+
+/** Terminal (expired) agent statuses eligible for pruning. */
+export const TERMINAL_AGENT_STATUSES: ReadonlySet<AgentStatus> = new Set(["completed", "stopped", "failed"]);
+
+/** Completed/failed agents older than this are auto-pruned on startup (stopped agents are pruned immediately). */
+export const STARTUP_PRUNE_AGE_MS = 15 * 60 * 1000;
+
+export interface PruneAgentsOptions {
+  /** Prune only this agent (plus its terminal descendants). */
+  agentId?: string;
+  /** Include `failed` agents (default true). */
+  includeFailed?: boolean;
+  /** Only prune agents whose last update is older than this many ms. */
+  olderThanMs?: number;
+}
+
+export interface PruneAgentsResult {
+  prunedIds: string[];
+  error?: string;
+}
 
 export interface OrchestratorConfig {
   stateDir: string;
@@ -40,7 +69,10 @@ export interface OrchestratorConfig {
   timerPollIntervalMs?: number;
   onOutbox?: (msg: OutboxMessage) => void;
   onAgentTextDelta?: (agentId: string, delta: string) => void;
-  onAgentToolActivity?: (agentId: string, toolName: string, phase: "start" | "end") => void;
+  onAgentThinkingDelta?: (agentId: string, delta: string) => void;
+  onAgentAssistantMessage?: (agentId: string, text: string) => void;
+  onAgentToolActivity?: (event: AgentToolActivityEvent) => void;
+  onAgentTraceEvent?: (event: AgentTraceEvent) => void;
 }
 
 const DEFAULT_ROOT_PROMPT = `You are the Root SuperAgent (always-on orchestrator) running on Pi Runtime.
@@ -65,11 +97,12 @@ export class SuperAgentOrchestrator implements ToolHost {
   private readonly timerPollIntervalMs: number;
   private readonly adapters = new Map<string, AgentSessionAdapter>();
   private readonly runningTurns = new Map<string, Promise<void>>();
+  private readonly traceBuffers = new Map<string, AgentTraceEvent[]>();
   private defaultSimImage?: string;
   private timerHandle?: NodeJS.Timeout;
   private inboxRunning = false;
   private started = false;
-  private rootAgentId = "root";
+  readonly rootAgentId = "root";
 
   constructor(
     private readonly config: OrchestratorConfig,
@@ -141,6 +174,10 @@ export class SuperAgentOrchestrator implements ToolHost {
       this.store.saveAgent(root);
     }
 
+    // 3b. Auto-prune expired agents so restarts/reloads stay clean:
+    //     stopped agents immediately; completed/failed ones once older than STARTUP_PRUNE_AGE_MS.
+    this.pruneStartupExpired();
+
     // 4. Mark previously running agents as idle on cold restart and enqueue recovery notices
     for (const agent of this.store.listAgents({ activeOnly: true })) {
       if (agent.status === "running") {
@@ -189,6 +226,94 @@ export class SuperAgentOrchestrator implements ToolHost {
     this.store.close();
   }
 
+  private pruneStartupExpired(): string[] {
+    const cutoff = Date.now() - STARTUP_PRUNE_AGE_MS;
+    return this.pruneWhere(
+      (a) =>
+        a.status === "stopped" ||
+        ((a.status === "completed" || a.status === "failed") && Date.parse(a.updatedAt) <= cutoff)
+    );
+  }
+
+  /**
+   * Remove expired (terminal) non-root agents from SQLite, in-memory adapters and trace buffers.
+   * - No agentId: prunes all `completed`/`stopped` (and `failed` unless includeFailed===false) agents,
+   *   optionally only those older than `olderThanMs`. Agents that still have a surviving
+   *   (non-pruned) child are kept so the tree never contains orphans.
+   * - With agentId: prunes that terminal agent plus all its descendants (which must all be terminal).
+   */
+  pruneAgents(options: PruneAgentsOptions = {}): PruneAgentsResult {
+    const includeFailed = options.includeFailed !== false;
+    const isPrunableStatus = (s: AgentStatus) =>
+      TERMINAL_AGENT_STATUSES.has(s) && (includeFailed || s !== "failed");
+
+    if (options.agentId) {
+      const target = this.store.getAgent(options.agentId);
+      if (!target) return { prunedIds: [], error: `Agent ${options.agentId} not found.` };
+      if (target.id === this.rootAgentId) return { prunedIds: [], error: "Cannot prune root SuperAgent." };
+      if (!TERMINAL_AGENT_STATUSES.has(target.status)) {
+        return {
+          prunedIds: [],
+          error: `Agent ${target.id} is still ${target.status}; only completed/stopped/failed agents can be pruned (use /stop first).`
+        };
+      }
+      const descendants = this.listDescendants(target.id);
+      const live = descendants.filter((d) => !TERMINAL_AGENT_STATUSES.has(d.status));
+      if (live.length > 0) {
+        return {
+          prunedIds: [],
+          error: `Agent ${target.id} has active descendant(s): ${live.map((d) => `${d.id}<${d.status}>`).join(", ")}`
+        };
+      }
+      const ids = new Set([target.id, ...descendants.map((d) => d.id)]);
+      return { prunedIds: this.deleteAgents(ids) };
+    }
+
+    const cutoff = options.olderThanMs !== undefined ? Date.now() - options.olderThanMs : undefined;
+    return {
+      prunedIds: this.pruneWhere(
+        (a) => isPrunableStatus(a.status) && (cutoff === undefined || Date.parse(a.updatedAt) <= cutoff)
+      )
+    };
+  }
+
+  private pruneWhere(predicate: (a: AgentNode) => boolean): string[] {
+    const all = this.store.listAgents();
+    const candidates = new Set(
+      all
+        .filter((a) => a.id !== this.rootAgentId && !this.runningTurns.has(a.id) && predicate(a))
+        .map((a) => a.id)
+    );
+    // Keep any candidate that still has a surviving child (avoid orphaned subtrees).
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const a of all) {
+        if (a.parentId && candidates.has(a.parentId) && !candidates.has(a.id)) {
+          candidates.delete(a.parentId);
+          changed = true;
+        }
+      }
+    }
+    return this.deleteAgents(candidates);
+  }
+
+  private deleteAgents(ids: Set<string>): string[] {
+    const pruned: string[] = [];
+    for (const id of ids) {
+      if (id === this.rootAgentId) continue;
+      const adapter = this.adapters.get(id);
+      if (adapter) {
+        void adapter.abort().catch(() => undefined);
+        adapter.dispose();
+        this.adapters.delete(id);
+      }
+      this.traceBuffers.delete(id);
+      if (this.store.deleteAgent(id)) pruned.push(id);
+    }
+    return pruned;
+  }
+
   setDefaultSimImage(image: string): void {
     this.defaultSimImage = image;
     this.store.setKv("defaultSimImage", image);
@@ -196,6 +321,52 @@ export class SuperAgentOrchestrator implements ToolHost {
 
   getDefaultSimImage(): string | undefined {
     return this.defaultSimImage;
+  }
+
+  /**
+   * Returns the recent execution trace (prompts, assistant messages, and tool calls)
+   * for any agent. Falls back to replaying Pi's session JSONL file if the in-memory
+   * buffer is empty (e.g. after a restart/reload).
+   */
+  getAgentTrace(agentId: string, limit = MAX_TRACE_EVENTS_PER_AGENT): AgentTraceEvent[] {
+    let buf = this.traceBuffers.get(agentId);
+    if (!buf || buf.length === 0) {
+      const node = this.store.getAgent(agentId);
+      if (node?.sessionFile) {
+        const replayed = replayTraceFromSessionFile(agentId, node.sessionFile, MAX_TRACE_EVENTS_PER_AGENT);
+        if (replayed.length > 0) {
+          buf = replayed;
+          this.traceBuffers.set(agentId, buf);
+        }
+      }
+    }
+    if (!buf || buf.length === 0) return [];
+    return buf.length > limit ? buf.slice(-limit) : [...buf];
+  }
+
+  private recordTraceEvent(event: AgentTraceEvent): void {
+    let buf = this.traceBuffers.get(event.agentId);
+    if (!buf) {
+      buf = [];
+      this.traceBuffers.set(event.agentId, buf);
+    }
+
+    // Coalesce consecutive streaming tool_update events for the same toolCallId
+    // so long-running bash output doesn't evict older trace entries.
+    if (event.kind === "tool_update" && buf.length > 0) {
+      const last = buf[buf.length - 1];
+      if (last.kind === "tool_update" && last.toolCallId === event.toolCallId) {
+        buf[buf.length - 1] = event;
+        this.config.onAgentTraceEvent?.(event);
+        return;
+      }
+    }
+
+    buf.push(event);
+    if (buf.length > MAX_TRACE_EVENTS_PER_AGENT) {
+      buf.splice(0, buf.length - MAX_TRACE_EVENTS_PER_AGENT);
+    }
+    this.config.onAgentTraceEvent?.(event);
   }
 
   /**
@@ -211,9 +382,13 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (directMatch) {
       const candidateId = directMatch[1];
       const target = this.store.getAgent(candidateId);
-      if (target && isAgentActive(target.status)) {
-        targetAgentId = target.id;
-        text = directMatch[2].trim();
+      if (target) {
+        // Explicit human chat with a finished subagent re-opens its Pi session conversation
+        this.reviveAgentForHuman(target);
+        if (isAgentActive(target.status)) {
+          targetAgentId = target.id;
+          text = directMatch[2].trim();
+        }
       }
     }
 
@@ -228,6 +403,54 @@ export class SuperAgentOrchestrator implements ToolHost {
 
     void this.drainInbox();
     return { routedTo: targetAgentId, eventId };
+  }
+
+  /**
+   * Send a human chat message directly to a specific agent (SuperAgent or Subagent).
+   * Unlike the `@id` fallback in handleHumanInput, this never silently reroutes to root:
+   * finished (completed/failed) agents are revived so the human can continue the conversation.
+   */
+  async sendHumanMessage(
+    agentId: string,
+    message: string
+  ): Promise<{ ok: boolean; routedTo?: string; eventId?: string; revived?: boolean; error?: string }> {
+    const text = message.trim();
+    if (!text) return { ok: false, error: "Message is empty." };
+    const target = this.store.getAgent(agentId);
+    if (!target) return { ok: false, error: `Agent ${agentId} not found.` };
+    const revived = this.reviveAgentForHuman(target);
+    if (!isAgentActive(target.status)) {
+      return { ok: false, error: `Agent ${agentId} is not active (status=${target.status}).` };
+    }
+    const res = await this.handleHumanInput(`@${target.id} ${text}`);
+    return { ok: true, routedTo: res.routedTo, eventId: res.eventId, revived };
+  }
+
+  /** Re-activate a completed/failed (non-root) agent when a human explicitly chats with it. */
+  private reviveAgentForHuman(node: AgentNode): boolean {
+    if (node.id === this.rootAgentId) return false;
+    if (node.status !== "completed" && node.status !== "failed") return false;
+    node.status = "idle";
+    node.updatedAt = nowIso();
+    this.store.saveAgent(node);
+    return true;
+  }
+
+  /** All descendants (children, grandchildren, ...) of an agent, in BFS order. */
+  listDescendants(agentId: string): AgentNode[] {
+    const all = this.store.listAgents();
+    const out: AgentNode[] = [];
+    const queue = [agentId];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const a of all) {
+        if (a.parentId === cur && a.id !== agentId) {
+          out.push(a);
+          queue.push(a.id);
+        }
+      }
+    }
+    return out;
   }
 
   /**
@@ -293,7 +516,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (!node || !isAgentActive(node.status)) {
       // Fallback to root if target stopped/completed and a human or handback arrived
       if (targetId !== this.rootAgentId && (ev.source === "human" || ev.kind === "handback")) {
-        await this.deliverToAgent(this.rootAgentId, this.formatEventPrompt(ev), "steer");
+        await this.deliverToAgent(this.rootAgentId, this.formatEventPrompt(ev), "steer", ev.source);
       }
       return;
     }
@@ -309,7 +532,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       ? "steer"
       : "followUp";
 
-    await this.deliverToAgent(node.id, this.formatEventPrompt(ev), mode);
+    await this.deliverToAgent(node.id, this.formatEventPrompt(ev), mode, ev.source);
   }
 
   private formatEventPrompt(ev: InboxEvent): string {
@@ -373,8 +596,72 @@ export class SuperAgentOrchestrator implements ToolHost {
       cwd,
       sessionsDir: this.sessionsDir,
       extensionFactories: [createAgentToolsExtension(node, this)],
-      onTextDelta: this.config.onAgentTextDelta,
-      onToolActivity: this.config.onAgentToolActivity
+      onTextDelta: (agentId, delta) => {
+        this.config.onAgentTextDelta?.(agentId, delta);
+      },
+      onThinkingDelta: (agentId, delta) => {
+        this.config.onAgentThinkingDelta?.(agentId, delta);
+      },
+      onThinkingEnd: (agentId, text) => {
+        this.recordTraceEvent({
+          kind: "thinking",
+          agentId,
+          text,
+          timestamp: nowIso()
+        });
+      },
+      onAssistantMessageEnd: (agentId, text) => {
+        this.recordTraceEvent({
+          kind: "assistant_text",
+          agentId,
+          text,
+          timestamp: nowIso()
+        });
+        this.config.onAgentAssistantMessage?.(agentId, text);
+      },
+      onAssistantError: (agentId, errorMessage) => {
+        this.recordTraceEvent({
+          kind: "error",
+          agentId,
+          message: errorMessage,
+          timestamp: nowIso()
+        });
+      },
+      onToolActivity: (event) => {
+        if (event.phase === "start") {
+          this.recordTraceEvent({
+            kind: "tool_start",
+            agentId: event.agentId,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            args: event.args,
+            argsSummary: event.argsSummary ?? formatToolArgsSummary(event.toolName, event.args),
+            timestamp: event.timestamp
+          });
+        } else if (event.phase === "update") {
+          this.recordTraceEvent({
+            kind: "tool_update",
+            agentId: event.agentId,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            partialOutput: event.partialOutput ?? "",
+            timestamp: event.timestamp
+          });
+        } else {
+          this.recordTraceEvent({
+            kind: "tool_end",
+            agentId: event.agentId,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            isError: Boolean(event.isError),
+            durationMs: event.durationMs,
+            outputPreview: event.outputPreview ?? "",
+            details: event.details,
+            timestamp: event.timestamp
+          });
+        }
+        this.config.onAgentToolActivity?.(event);
+      }
     });
 
     if (adapter.sessionFile && adapter.sessionFile !== node.sessionFile) {
@@ -390,11 +677,20 @@ export class SuperAgentOrchestrator implements ToolHost {
   private async deliverToAgent(
     agentId: string,
     message: string,
-    mode: "steer" | "followUp" = "steer"
+    mode: "steer" | "followUp" = "steer",
+    source: "human" | "parent" | "system" | "timer" | "agent" = "system"
   ): Promise<void> {
     const node = this.store.getAgent(agentId);
     if (!node) return;
     const adapter = await this.ensureAdapter(node);
+
+    this.recordTraceEvent({
+      kind: "prompt",
+      agentId,
+      text: message,
+      source,
+      timestamp: nowIso()
+    });
 
     // If the agent is already mid-run, use Pi's native steer/followUp without blocking the dispatcher
     if (adapter.isStreaming()) {
@@ -677,7 +973,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     });
 
     // Dispatch initial task asynchronously (parallel execution!)
-    await this.deliverToAgent(node.id, req.task, "steer");
+    await this.deliverToAgent(node.id, req.task, "steer", "parent");
 
     return {
       ok: true,
@@ -698,7 +994,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       return { ok: false, error: `Agent ${targetAgentId} is not active (status=${target.status}).` };
     }
     const formatted = `[Message from ${fromAgentId}]\n${message}`;
-    await this.deliverToAgent(target.id, formatted, mode);
+    await this.deliverToAgent(target.id, formatted, mode, fromAgentId === "human" ? "human" : "parent");
     return { ok: true };
   }
 

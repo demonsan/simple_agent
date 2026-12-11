@@ -1,5 +1,8 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { AgentNode } from "../core/model.js";
+import type { AgentToolActivityEvent, AgentTraceEvent, ToolActivityPhase } from "./trace.js";
+
+export type { AgentToolActivityEvent, AgentTraceEvent, ToolActivityPhase };
 
 export interface SessionRunResult {
   assistantText: string;
@@ -23,7 +26,11 @@ export interface CreateAdapterContext {
   sessionsDir: string;
   extensionFactories: ExtensionFactory[];
   onTextDelta?: (agentId: string, delta: string) => void;
-  onToolActivity?: (agentId: string, toolName: string, phase: "start" | "end") => void;
+  onThinkingDelta?: (agentId: string, delta: string) => void;
+  onThinkingEnd?: (agentId: string, text: string) => void;
+  onAssistantMessageEnd?: (agentId: string, text: string) => void;
+  onAssistantError?: (agentId: string, errorMessage: string) => void;
+  onToolActivity?: (event: AgentToolActivityEvent) => void;
 }
 
 export interface SessionAdapterFactory {

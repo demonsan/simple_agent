@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import type { OutboxMessage } from "../core/model.js";
 import { SuperAgentOrchestrator } from "../core/orchestrator.js";
 import { PiSessionAdapterFactory } from "../runtime/pi-adapter.js";
-import { executeSlashCommand } from "./commands.js";
+import { executeSlashCommand, RELOAD_EXIT_CODE, type CommandContext } from "./commands.js";
+import { createPiModelService, type ModelService } from "./model-service.js";
 import { createSuperAgentTui, type SuperAgentTuiController } from "./tui.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -46,9 +47,17 @@ function formatOutboxPlain(msg: OutboxMessage): string {
 
 async function runPlainCli(
   orchestrator: SuperAgentOrchestrator,
-  opts: { stateDir: string; blueprintsDir: string }
+  opts: { stateDir: string; blueprintsDir: string; modelService: ModelService }
 ): Promise<void> {
-  console.log(`pi-superagent started (stateDir=${opts.stateDir}, blueprints=${opts.blueprintsDir})`);
+  const commandCtx: CommandContext = {
+    stateDir: opts.stateDir,
+    blueprintsDir: opts.blueprintsDir,
+    modelService: opts.modelService
+  };
+
+  console.log(
+    `pi-superagent started (model=${opts.modelService.getActiveModel().spec}, stateDir=${opts.stateDir}, blueprints=${opts.blueprintsDir})`
+  );
   if (orchestrator.getDefaultSimImage()) {
     console.log(`Default CPU simulation Docker image: ${orchestrator.getDefaultSimImage()}`);
   }
@@ -60,6 +69,7 @@ async function runPlainCli(
     prompt: "superagent> "
   });
 
+  let activeWindow = "global";
   rl.prompt();
 
   rl.on("line", async (rawLine) => {
@@ -71,17 +81,35 @@ async function runPlainCli(
 
     try {
       if (line.startsWith("/")) {
-        const res = await executeSlashCommand(orchestrator, line);
+        commandCtx.activeWindow = activeWindow;
+        const res = await executeSlashCommand(orchestrator, line, commandCtx);
         if (res.output) console.log(res.output);
+        if (res.action && typeof res.action === "object" && res.action.type === "focus") {
+          activeWindow = res.action.target;
+          rl.setPrompt(activeWindow === "global" ? "superagent> " : `superagent[${activeWindow}]> `);
+        }
         if (res.action === "exit") {
           console.log("Shutting down pi-superagent...");
           await orchestrator.stop();
           rl.close();
           process.exit(0);
         }
+        if (res.action === "reload") {
+          await orchestrator.stop();
+          rl.close();
+          process.exit(RELOAD_EXIT_CODE);
+        }
+        if (res.action === "clear") {
+          console.clear();
+        }
       } else {
-        const routed = await orchestrator.handleHumanInput(line);
-        console.log(`→ queued to [${routed.routedTo}] (event ${routed.eventId})`);
+        if (activeWindow !== "global" && !line.startsWith("@")) {
+          const res = await orchestrator.sendHumanMessage(activeWindow, line);
+          console.log(res.ok ? `→ queued to [${res.routedTo}] (event ${res.eventId})` : `Error: ${res.error}`);
+        } else {
+          const routed = await orchestrator.handleHumanInput(line);
+          console.log(`→ queued to [${routed.routedTo}] (event ${routed.eventId})`);
+        }
       }
     } catch (err) {
       console.error("Error:", err instanceof Error ? err.message : String(err));
@@ -118,30 +146,49 @@ async function main(): Promise<void> {
       onAgentTextDelta: (agentId, delta) => {
         tuiController?.onAgentTextDelta(agentId, delta);
       },
-      onAgentToolActivity: (agentId, toolName, phase) => {
+      onAgentThinkingDelta: (agentId, delta) => {
+        tuiController?.onAgentThinkingDelta(agentId, delta);
+      },
+      onAgentAssistantMessage: (agentId, text) => {
+        tuiController?.onAgentAssistantMessage(agentId, text);
+      },
+      onAgentToolActivity: (event) => {
         if (tuiController) {
-          tuiController.onAgentToolActivity(agentId, toolName, phase);
-        } else if (phase === "start") {
-          process.stdout.write(`  · [${agentId}] calling tool: ${toolName}\n`);
+          tuiController.onAgentToolActivity(event);
+        } else if (event.phase === "start") {
+          const argPart = event.argsSummary ? `: ${event.argsSummary}` : "";
+          process.stdout.write(`  ▶ [${event.agentId}] ${event.toolName}${argPart}\n`);
+        } else if (event.phase === "end" && event.isError) {
+          const errPreview = event.outputPreview ? ` — ${event.outputPreview.split(/\r?\n/)[0]}` : "";
+          process.stdout.write(`  ✗ [${event.agentId}] ${event.toolName} failed${errPreview}\n`);
         }
+      },
+      onAgentTraceEvent: (event) => {
+        tuiController?.onAgentTraceEvent(event);
       }
     },
     new PiSessionAdapterFactory()
   );
 
   await orchestrator.start();
+  const modelService = await createPiModelService(orchestrator, process.cwd());
 
   if (useTui) {
     tuiController = createSuperAgentTui(orchestrator, {
       stateDir: opts.stateDir,
       blueprintsDir: opts.blueprintsDir,
+      modelService,
       onShutdown: async () => {
         await orchestrator.stop();
       }
     });
     await tuiController.start();
   } else {
-    await runPlainCli(orchestrator, opts);
+    await runPlainCli(orchestrator, {
+      stateDir: opts.stateDir,
+      blueprintsDir: opts.blueprintsDir,
+      modelService
+    });
   }
 }
 

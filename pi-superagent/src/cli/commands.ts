@@ -1,10 +1,115 @@
 import path from "node:path";
 import type { SlashCommand } from "@earendil-works/pi-tui";
 import type { AgentNode } from "../core/model.js";
-import type { SuperAgentOrchestrator } from "../core/orchestrator.js";
+import { TERMINAL_AGENT_STATUSES, type SuperAgentOrchestrator } from "../core/orchestrator.js";
+import type { ModelService } from "./model-service.js";
 
-export function renderTree(agents: AgentNode[]): string {
-  if (agents.length === 0) return "(no agents)";
+/** Exit code recognized by bin/pi-superagent to re-exec cleanly with freshly loaded code. */
+export const RELOAD_EXIT_CODE = 75;
+
+export interface CommandContext {
+  stateDir?: string;
+  blueprintsDir?: string;
+  modelService?: ModelService;
+  /** Currently focused window ("global" or an agent id). Used to scope /subagent. */
+  activeWindow?: string;
+}
+
+/** Resolve the agent that owns the current window scope (global → root). */
+export function resolveScopeAgentId(orchestrator: SuperAgentOrchestrator, activeWindow?: string): string {
+  if (!activeWindow || activeWindow === "global" || activeWindow === "all") return orchestrator.rootAgentId;
+  return orchestrator.store.getAgent(activeWindow) ? activeWindow : orchestrator.rootAgentId;
+}
+
+/** Resolve a user-typed agent reference by exact id, unique id prefix, or unique name. */
+export function resolveAgentRef(
+  orchestrator: SuperAgentOrchestrator,
+  ref: string
+): { ok: true; agent: AgentNode } | { ok: false; error: string } {
+  const agents = orchestrator.listAgents("human");
+  const exact = agents.find((a) => a.id === ref);
+  if (exact) return { ok: true, agent: exact };
+  const q = ref.toLowerCase();
+  const byPrefix = agents.filter((a) => a.id.toLowerCase().startsWith(q));
+  if (byPrefix.length === 1) return { ok: true, agent: byPrefix[0] };
+  const byName = agents.filter((a) => a.name.toLowerCase() === q);
+  if (byName.length === 1) return { ok: true, agent: byName[0] };
+  const candidates = byPrefix.length > 1 ? byPrefix : byName;
+  if (candidates.length > 1) {
+    return { ok: false, error: `Ambiguous agent '${ref}': ${candidates.map((a) => a.id).join(", ")}` };
+  }
+  return { ok: false, error: `Agent '${ref}' not found. Use /subagent to list agents.` };
+}
+
+export interface SubagentListing {
+  scopeId: string;
+  /** Descendants of the scope agent. */
+  scoped: AgentNode[];
+  /** Other non-root agents not under the scope (shown when scoped is empty, or as "others"). */
+  others: AgentNode[];
+}
+
+export function listSubagents(orchestrator: SuperAgentOrchestrator, activeWindow?: string): SubagentListing {
+  const scopeId = resolveScopeAgentId(orchestrator, activeWindow);
+  const scoped = orchestrator.listDescendants(scopeId);
+  const scopedIds = new Set(scoped.map((a) => a.id));
+  const others = orchestrator
+    .listAgents("human")
+    .filter((a) => a.id !== scopeId && a.id !== orchestrator.rootAgentId && !scopedIds.has(a.id));
+  return { scopeId, scoped, others };
+}
+
+function formatSubagentRow(a: AgentNode, scopeDepth = 0): string {
+  const indent = "  ".repeat(Math.max(0, a.depth - scopeDepth - 1));
+  const task = a.taskSummary.replace(/\s+/g, " ").slice(0, 70);
+  return `  ${indent}- ${a.id} (${a.name}) <${a.status}> parent=${a.parentId ?? "-"}${task ? ` | ${task}` : ""}`;
+}
+
+export function renderSubagentList(orchestrator: SuperAgentOrchestrator, activeWindow?: string): string {
+  const { scopeId, scoped, others } = listSubagents(orchestrator, activeWindow);
+  const scopeNode = orchestrator.store.getAgent(scopeId);
+  const scopeLabel = scopeId === orchestrator.rootAgentId ? `${scopeId} (Global)` : `${scopeId} (${scopeNode?.name ?? "?"})`;
+  const scopeDepth = scopeNode?.depth ?? 0;
+  const lines: string[] = [];
+  if (scoped.length > 0) {
+    lines.push(`Subagents of ${scopeLabel} (${scoped.length}):`);
+    for (const a of scoped) lines.push(formatSubagentRow(a, scopeDepth));
+  } else {
+    lines.push(`${scopeLabel} has no subagents.`);
+  }
+  if (others.length > 0) {
+    lines.push(scoped.length > 0 ? `Other agents (${others.length}):` : `All other active/recent agents (${others.length}):`);
+    for (const a of others) lines.push(formatSubagentRow(a, a.depth - 1));
+  } else if (scoped.length === 0) {
+    lines.push("No other subagents exist yet.");
+  }
+  lines.push("Use /subagent <id> to switch into its window, or /subagent <id> <message> to message it directly.");
+  return lines.join("\n");
+}
+
+/** Statuses hidden from the default /tree view (use /tree --all or /prune). */
+export const TREE_HIDDEN_STATUSES: ReadonlySet<AgentNode["status"]> = new Set(["completed", "stopped"]);
+
+export function renderTree(agents: AgentNode[], options?: { all?: boolean }): string {
+  let hiddenCount = 0;
+  if (!options?.all) {
+    // Hide completed/stopped agents, but keep any that still have a visible descendant (no orphans).
+    const byId = new Map(agents.map((a) => [a.id, a]));
+    const keep = new Set<string>();
+    for (const a of agents) {
+      if (a.parentId !== null && TREE_HIDDEN_STATUSES.has(a.status)) continue;
+      let cur: AgentNode | undefined = a;
+      while (cur && !keep.has(cur.id)) {
+        keep.add(cur.id);
+        cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+      }
+    }
+    hiddenCount = agents.length - keep.size;
+    agents = agents.filter((a) => keep.has(a.id));
+  }
+  const footer =
+    hiddenCount > 0 ? `(+${hiddenCount} completed/stopped hidden; use /tree --all or /prune)` : undefined;
+  if (agents.length === 0) return footer ? `(no agents)\n${footer}` : "(no agents)";
   const byParent = new Map<string | null, AgentNode[]>();
   for (const a of agents) {
     const list = byParent.get(a.parentId) ?? [];
@@ -34,6 +139,77 @@ export function renderTree(agents: AgentNode[]): string {
     });
   };
   visit(null, "");
+  if (footer) lines.push(footer);
+  return lines.join("\n");
+}
+
+export function renderPruneResult(res: { prunedIds: string[]; error?: string }, target?: string): string {
+  if (res.error) return `Error: ${res.error}`;
+  if (res.prunedIds.length === 0) {
+    return target ? `Nothing pruned for ${target}.` : "No expired (completed/stopped/failed) agents to prune.";
+  }
+  return `Pruned ${res.prunedIds.length} expired agent(s): ${res.prunedIds.join(", ")}`;
+}
+
+export function renderStatus(orchestrator: SuperAgentOrchestrator, ctx?: CommandContext): string {
+  const agents = orchestrator.listAgents("human");
+  const counts = new Map<string, number>();
+  for (const a of agents) {
+    counts.set(a.status, (counts.get(a.status) ?? 0) + 1);
+  }
+  const statusBreakdown =
+    counts.size > 0
+      ? Array.from(counts.entries())
+          .map(([status, count]) => `${status}:${count}`)
+          .join(", ")
+      : "none";
+
+  const activeModel = ctx?.modelService?.getActiveModel();
+  const modelText = activeModel
+    ? `${activeModel.spec}${activeModel.source !== "unset" ? ` (${activeModel.source})` : ""}`
+    : (orchestrator.store.getKv<string>("defaultModel") ?? "(pi default)");
+
+  const pendingApprovals = orchestrator.store.listApprovals("pending").length;
+  const activeLeases = orchestrator.store.listActiveScopeLeases().length;
+  const activeTimers = orchestrator.store.listTimers(true).length;
+  const policy = orchestrator.store.getLatestPolicy();
+  const simImage = orchestrator.getDefaultSimImage() ?? "(not set)";
+
+  const lines = [
+    `Model:      ${modelText}`,
+    `Agents:     ${agents.length} total (${statusBreakdown})`,
+    `Approvals:  ${pendingApprovals} pending`,
+    `Leases:     ${activeLeases} active`,
+    `Timers:     ${activeTimers} active`,
+    `Policy:     v${policy.version}`,
+    `Sim Image:  ${simImage}`
+  ];
+  if (ctx?.stateDir) lines.push(`State Dir:  ${ctx.stateDir}`);
+  if (ctx?.blueprintsDir) lines.push(`Blueprints: ${ctx.blueprintsDir}`);
+  return lines.join("\n");
+}
+
+export function renderModelList(modelService?: ModelService): string {
+  if (!modelService) {
+    return "Pi Runtime model registry is not initialized.";
+  }
+  const active = modelService.getActiveModel();
+  const models = modelService.listAvailableModels();
+  const lines: string[] = [
+    `Active model: ${active.spec} (${active.source})`
+  ];
+  if (models.length === 0) {
+    lines.push("No available models found in Pi Runtime registry.");
+    return lines.join("\n");
+  }
+  lines.push(`Available Pi Runtime models (${models.length}):`);
+  for (const m of models) {
+    const isCurrent = m.spec.toLowerCase() === active.spec.toLowerCase();
+    const marker = isCurrent ? "●" : " ";
+    const label = m.name && m.name !== m.id ? `${m.spec} — ${m.name}` : m.spec;
+    lines.push(`  ${marker} ${label}${isCurrent ? " (active)" : ""}`);
+  }
+  lines.push("Use /model <provider/modelId or modelId> to switch.");
   return lines.join("\n");
 }
 
@@ -42,9 +218,14 @@ export function helpText(): string {
     "Commands (use Tab for autocomplete):",
     "  <message>                       Send instruction to focused window (or Root SuperAgent in Global Feed)",
     "  @<agent_id> <message>           Steer any specific active agent from any window",
+    "  /status                         Show orchestrator status, active model, agents & approvals",
+    "  /model [list|<model>]           Select or inspect active Pi Runtime model",
     "  /panel                          Open Global Task Panel overlay (shortcut: Ctrl+P)",
-    "  /focus <global|agent_id>        Switch active window (shortcuts: Ctrl+N / Ctrl+B / Alt+1..9)",
-    "  /tree                           Show live dynamic SuperAgent / Subagent tree",
+    "  /focus <global|all|agent_id>    Switch active window & view live Pi Runtime execution trace",
+    "  /switch [global|all|agent_id]   Switch active window (or open interactive selector if omitted)",
+    "  /subagent[s] [id] [message]     List subagents of focused window / switch into one / message it directly",
+    "  /tree [--all]                   Show live SuperAgent / Subagent tree (--all includes completed/stopped)",
+    "  /prune [agent_id]               Remove expired (completed/stopped/failed) agents (aliases: /clean, /cleanup)",
     "  /leases                         Show active path scope leases across workspaces",
     "  /blueprints [reload]            List dynamically registered blueprints (or hot-reload)",
     "  /approvals                      List pending deferred human approvals",
@@ -58,13 +239,39 @@ export function helpText(): string {
     "  /memory [section]               Inspect 5-layer memory (instructions|notes|knowledge|tasks|past)",
     "  /dream [focus]                  Trigger background Dreaming memory curation & synthesis",
     "  /ledger [limit]                 View recent kernel simulation/optimization experiments",
-    "  /clear                          Clear current window log buffer",
+    "  /reload                         Hot-reload pi-superagent CLI, UI & blueprints in place",
+    "  /clear                          Clear current window transcript view",
     "  /help                           Show this help",
     "  /exit                           Gracefully shut down"
   ].join("\n");
 }
 
-export function buildSlashCommands(orchestrator: SuperAgentOrchestrator): SlashCommand[] {
+export function buildSlashCommands(
+  orchestrator: SuperAgentOrchestrator,
+  modelService?: ModelService,
+  getActiveWindow?: () => string
+): SlashCommand[] {
+  const subagentCompletions = (argText: string) => {
+    // Only complete the first argument (agent id); once a message is being typed, stop.
+    if (/\s/.test(argText)) return null;
+    const q = argText.toLowerCase();
+    const { scopeId, scoped, others } = listSubagents(orchestrator, getActiveWindow?.());
+    const match = (a: AgentNode) => a.id.toLowerCase().startsWith(q) || a.name.toLowerCase().includes(q);
+    const items = [
+      ...scoped.filter(match).map((a) => ({
+        value: a.id,
+        label: a.id,
+        description: `${a.name} <${a.status}> (child of ${a.parentId ?? scopeId})`
+      })),
+      ...others.filter(match).map((a) => ({
+        value: a.id,
+        label: a.id,
+        description: `${a.name} <${a.status}> parent=${a.parentId ?? "-"}`
+      }))
+    ];
+    return items.length > 0 ? items : null;
+  };
+
   const agentCompletions = (prefix: string) =>
     orchestrator
       .listAgents("human")
@@ -74,6 +281,19 @@ export function buildSlashCommands(orchestrator: SuperAgentOrchestrator): SlashC
         label: a.id,
         description: `${a.name} <${a.status}>`
       }));
+
+  const terminalAgentCompletions = (prefix: string) => {
+    const items = orchestrator
+      .listAgents("human")
+      .filter(
+        (a) =>
+          a.id !== orchestrator.rootAgentId &&
+          TERMINAL_AGENT_STATUSES.has(a.status) &&
+          a.id.toLowerCase().startsWith(prefix.toLowerCase())
+      )
+      .map((a) => ({ value: a.id, label: a.id, description: `${a.name} <${a.status}>` }));
+    return items.length > 0 ? items : null;
+  };
 
   const approvalCompletions = (prefix: string) =>
     orchestrator.store
@@ -85,21 +305,89 @@ export function buildSlashCommands(orchestrator: SuperAgentOrchestrator): SlashC
         description: `${a.agentId}: ${a.action}`
       }));
 
+  const modelCompletions = (prefix: string) => {
+    const q = prefix.toLowerCase();
+    const models = modelService?.listAvailableModels() ?? [];
+    const activeSpec = modelService?.getActiveModel().spec.toLowerCase();
+    const items = models
+      .filter(
+        (m) =>
+          m.spec.toLowerCase().includes(q) ||
+          m.id.toLowerCase().includes(q) ||
+          m.name.toLowerCase().includes(q)
+      )
+      .map((m) => ({
+        value: m.spec,
+        label: m.spec,
+        description: `${m.name}${m.spec.toLowerCase() === activeSpec ? " (active)" : ""}`
+      }));
+    if ("list".startsWith(q)) {
+      items.push({ value: "list", label: "list", description: "List all available Pi Runtime models" });
+    }
+    return items;
+  };
+
+  const focusCompletions = (prefix: string) => {
+    const items = [
+      { value: "global", label: "global", description: "Global unified feed (Root SuperAgent)" },
+      { value: "all", label: "all", description: "Alias for global unified feed" },
+      ...agentCompletions("")
+    ];
+    return items.filter((i) => i.value.toLowerCase().startsWith(prefix.toLowerCase()));
+  };
+
   return [
+    { name: "help", description: "Show available commands and shortcuts" },
+    { name: "status", description: "Show orchestrator status, model, agents & approvals" },
+    {
+      name: "model",
+      description: "Select or inspect active Pi Runtime model",
+      argumentHint: "[list|<provider/model>]",
+      getArgumentCompletions: modelCompletions
+    },
+    {
+      name: "subagent",
+      description: "List subagents of focused SuperAgent, switch into one, or message it directly",
+      argumentHint: "[subagent_id] [message]",
+      getArgumentCompletions: subagentCompletions
+    },
+    {
+      name: "subagents",
+      description: "Alias of /subagent",
+      argumentHint: "[subagent_id] [message]",
+      getArgumentCompletions: subagentCompletions
+    },
+    {
+      name: "tree",
+      description: "Show live SuperAgent / Subagent tree (hides completed/stopped)",
+      argumentHint: "[--all]",
+      getArgumentCompletions: (prefix) =>
+        "--all".startsWith(prefix.toLowerCase())
+          ? [{ value: "--all", label: "--all", description: "Include completed/stopped agents" }]
+          : []
+    },
+    ...(["prune", "clean", "cleanup"] as const).map((name) => ({
+      name,
+      description:
+        name === "prune"
+          ? "Remove expired (completed/stopped/failed) agents from tabs, /tree & state"
+          : "Alias of /prune",
+      argumentHint: "[agent_id]",
+      getArgumentCompletions: terminalAgentCompletions
+    })),
     { name: "panel", description: "Open Global Task Panel overlay (Ctrl+P)" },
     {
       name: "focus",
-      description: "Switch active window to global or a specific agent",
-      argumentHint: "<global|agent_id>",
-      getArgumentCompletions: (prefix) => {
-        const items = [
-          { value: "global", label: "global", description: "Global unified feed (Root SuperAgent)" },
-          ...agentCompletions("")
-        ];
-        return items.filter((i) => i.value.toLowerCase().startsWith(prefix.toLowerCase()));
-      }
+      description: "Switch active window to global/all or a specific agent",
+      argumentHint: "<global|all|agent_id>",
+      getArgumentCompletions: focusCompletions
     },
-    { name: "tree", description: "Show live dynamic SuperAgent / Subagent tree" },
+    {
+      name: "switch",
+      description: "Switch active window to an agent (or open interactive selector)",
+      argumentHint: "[global|all|agent_id]",
+      getArgumentCompletions: focusCompletions
+    },
     { name: "leases", description: "Show active path scope leases across workspaces" },
     {
       name: "blueprints",
@@ -154,42 +442,131 @@ export function buildSlashCommands(orchestrator: SuperAgentOrchestrator): SlashC
     },
     { name: "dream", description: "Trigger background Dreaming memory curation", argumentHint: "[focus]" },
     { name: "ledger", description: "View recent experiment ledger entries", argumentHint: "[limit]" },
+    { name: "reload", description: "Hot-reload pi-superagent CLI, UI & blueprints in place" },
     { name: "clear", description: "Clear current window output buffer" },
-    { name: "help", description: "Show available commands and shortcuts" },
     { name: "exit", description: "Gracefully shut down pi-superagent" }
   ];
 }
 
 export interface CommandResult {
   output?: string;
-  action?: "exit" | "open_panel" | "clear" | { type: "focus"; target: string };
+  action?:
+    | "exit"
+    | "reload"
+    | "open_panel"
+    | "open_model_selector"
+    | "clear"
+    | "pruned"
+    | { type: "focus"; target: string }
+    | { type: "open_subagent_selector"; scopeId: string; agentIds: string[] }
+    | { type: "sent"; target: string; text: string };
 }
 
 export async function executeSlashCommand(
   orchestrator: SuperAgentOrchestrator,
-  rawLine: string
+  rawLine: string,
+  ctx?: CommandContext
 ): Promise<CommandResult> {
   const line = rawLine.trim();
 
   if (line === "/exit" || line === "/quit") {
     return { action: "exit" };
   }
+  if (line === "/reload") {
+    return { output: "Reloading pi-superagent...", action: "reload" };
+  }
   if (line === "/panel" || line === "/switch") {
     return { action: "open_panel" };
+  }
+  if (line.startsWith("/switch ")) {
+    const rawTarget = line.slice(8).trim();
+    if (!rawTarget) return { action: "open_panel" };
+    const target = rawTarget.toLowerCase() === "all" ? "global" : rawTarget;
+    return { action: { type: "focus", target } };
   }
   if (line === "/clear") {
     return { action: "clear" };
   }
-  if (line.startsWith("/focus ")) {
-    const target = line.slice(7).trim();
-    if (!target) return { output: "Usage: /focus <global|agent_id>" };
+  if (line === "/status") {
+    return { output: renderStatus(orchestrator, ctx) };
+  }
+  if (line === "/model" || line.startsWith("/model ")) {
+    const arg = line.slice(6).trim();
+    if (!arg) {
+      return {
+        output: renderModelList(ctx?.modelService),
+        action: "open_model_selector"
+      };
+    }
+    if (arg === "list") {
+      return { output: renderModelList(ctx?.modelService) };
+    }
+    if (!ctx?.modelService) {
+      return { output: "Error: Pi Runtime model registry is not available." };
+    }
+    const res = await ctx.modelService.selectModel(arg);
+    if (!res.ok) {
+      return { output: `Error: ${res.error}` };
+    }
+    return {
+      output: `Active model set to ${res.model.spec} (${res.model.name}). New agent sessions (or /reload) will use this model.`
+    };
+  }
+  if (line === "/focus" || line.startsWith("/focus ")) {
+    const rawTarget = line.slice(6).trim();
+    if (!rawTarget) return { output: "Usage: /focus <global|all|agent_id>" };
+    const target = rawTarget.toLowerCase() === "all" ? "global" : rawTarget;
     return { action: { type: "focus", target } };
+  }
+  const subMatch = line.match(/^\/subagents?(?:\s+([\s\S]*))?$/);
+  if (subMatch) {
+    const rest = (subMatch[1] ?? "").trim();
+    if (!rest) {
+      const { scopeId, scoped, others } = listSubagents(orchestrator, ctx?.activeWindow);
+      const agentIds = [...scoped, ...others].map((a) => a.id);
+      return {
+        output: renderSubagentList(orchestrator, ctx?.activeWindow),
+        action: agentIds.length > 0 ? { type: "open_subagent_selector", scopeId, agentIds } : undefined
+      };
+    }
+    const spaceIdx = rest.search(/\s/);
+    const ref = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
+    const message = spaceIdx === -1 ? "" : rest.slice(spaceIdx).trim();
+    const resolved = resolveAgentRef(orchestrator, ref.replace(/^@/, ""));
+    if (!resolved.ok) return { output: `Error: ${resolved.error}` };
+    const agent = resolved.agent;
+    if (!message) {
+      return {
+        output: `Switched to ${agent.id} (${agent.name}) <${agent.status}>. Messages typed now go directly to this agent.`,
+        action: { type: "focus", target: agent.id }
+      };
+    }
+    const res = await orchestrator.sendHumanMessage(agent.id, message);
+    if (!res.ok) return { output: `Error: ${res.error}` };
+    return {
+      output: `→ Sent to ${agent.id} (${agent.name})${res.revived ? " [re-opened finished agent]" : ""}. Use /subagent ${agent.id} to view its live trace.`,
+      action: { type: "sent", target: agent.id, text: message }
+    };
   }
   if (line === "/help") {
     return { output: helpText() };
   }
-  if (line === "/tree") {
-    return { output: renderTree(orchestrator.listAgents("human")) };
+  const treeMatch = line.match(/^\/tree(?:\s+(.*))?$/);
+  if (treeMatch) {
+    const arg = (treeMatch[1] ?? "").trim();
+    const all = arg === "--all" || arg === "-a" || arg === "all";
+    return { output: renderTree(orchestrator.listAgents("human"), { all }) };
+  }
+  const pruneMatch = line.match(/^\/(?:prune|clean|cleanup)(?:\s+(.*))?$/);
+  if (pruneMatch) {
+    const ref = (pruneMatch[1] ?? "").trim().replace(/^@/, "");
+    if (!ref || ref === "--all" || ref === "all") {
+      return { output: renderPruneResult(orchestrator.pruneAgents()), action: "pruned" };
+    }
+    const resolved = resolveAgentRef(orchestrator, ref);
+    if (!resolved.ok) return { output: `Error: ${resolved.error}` };
+    const res = orchestrator.pruneAgents({ agentId: resolved.agent.id });
+    return { output: renderPruneResult(res, resolved.agent.id), action: res.error ? undefined : "pruned" };
   }
   if (line === "/leases") {
     const leases = orchestrator.store.listActiveScopeLeases();

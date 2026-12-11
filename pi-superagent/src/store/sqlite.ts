@@ -189,6 +189,33 @@ export class SuperAgentStore {
     return nodes;
   }
 
+  /**
+   * Permanently delete an agent row and its dangling runtime records:
+   * scope leases, pending/processing inbox events targeting it, its approvals,
+   * and active timers targeting it. Returns true if the agent row existed.
+   */
+  deleteAgent(agentId: string): boolean {
+    return this.atomic(() => {
+      const res = this.db.prepare("DELETE FROM agents WHERE id = ?").run(agentId);
+      this.db.prepare("DELETE FROM scope_leases WHERE agent_id = ?").run(agentId);
+      this.db.prepare("DELETE FROM approvals WHERE agent_id = ?").run(agentId);
+      this.db
+        .prepare(
+          "DELETE FROM inbox WHERE status IN ('pending', 'processing') AND json_extract(data, '$.targetAgentId') = ?"
+        )
+        .run(agentId);
+      const timerRows = this.db
+        .prepare("SELECT data FROM timers WHERE status = 'active' AND json_extract(data, '$.targetAgentId') = ?")
+        .all(agentId) as Array<{ data: string }>;
+      for (const row of timerRows) {
+        const t = JSON.parse(row.data) as TimerRecord;
+        t.status = "cancelled";
+        this.saveTimer(t);
+      }
+      return Number(res.changes) > 0;
+    });
+  }
+
   // ---- Blueprints ----
 
   saveBlueprint(bp: Blueprint): void {
