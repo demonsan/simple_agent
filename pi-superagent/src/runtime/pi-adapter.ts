@@ -39,13 +39,17 @@ export interface ModelCandidate {
 
 export interface ModelLookup<TModel extends ModelCandidate = ModelCandidate> {
   find?(provider: string, modelId: string): TModel | undefined;
+  hasConfiguredAuth?(model: TModel): boolean;
   getAvailable(): readonly TModel[];
   getAll?(): readonly TModel[];
 }
 
 /**
  * Resolves a per-agent model spec ("provider/id" or "id") against Pi's ModelRegistry.
- * Returns undefined if unset or not found so createAgentSession falls back to default model.
+ * Only resolves to models whose provider has configured auth (from `getAvailable()` or
+ * `find()` verified by `hasConfiguredAuth()`), never falling back to unconfigured built-in
+ * providers (e.g. `azure`). Returns undefined if unset, `"inherit"`/`"default"`, or not
+ * available so `createAgentSession` gracefully falls back to the configured default model.
  */
 export function resolveNodeModel<TModel extends ModelCandidate>(
   modelSpec: string | undefined,
@@ -55,38 +59,36 @@ export function resolveNodeModel<TModel extends ModelCandidate>(
   if (!query) return undefined;
 
   const lower = query.toLowerCase();
-  const available = lookup.getAvailable();
-  const all = lookup.getAll ? lookup.getAll() : [];
+  if (lower === "inherit" || lower === "default") return undefined;
 
-  // 1. Try "provider/id" format
+  const available = lookup.getAvailable();
+
+  // 1. Try "provider/id" format against available (auth-configured) models first
   const slashIdx = query.indexOf("/");
   if (slashIdx > 0 && slashIdx < query.length - 1) {
     const provider = query.slice(0, slashIdx);
     const modelId = query.slice(slashIdx + 1);
-
-    const exact = lookup.find?.(provider, modelId);
-    if (exact) return exact;
-
     const pLower = provider.toLowerCase();
     const idLower = modelId.toLowerCase();
-    const fromAvailable = available.find(
-      (m) => m.provider.toLowerCase() === pLower && m.id.toLowerCase() === idLower
-    );
-    if (fromAvailable) return fromAvailable;
 
-    const fromAll = all.find(
-      (m) => m.provider.toLowerCase() === pLower && m.id.toLowerCase() === idLower
-    );
-    if (fromAll) return fromAll;
+    const exactAvailable =
+      available.find((m) => m.provider === provider && m.id === modelId) ??
+      available.find((m) => m.provider.toLowerCase() === pLower && m.id.toLowerCase() === idLower);
+    if (exactAvailable) return exactAvailable;
+
+    // Allow lookup.find() only when the registry explicitly confirms auth is configured
+    const found = lookup.find?.(provider, modelId);
+    if (found && lookup.hasConfiguredAuth?.(found)) {
+      return found;
+    }
   }
 
-  // 2. Try matching by model id (or canonical "provider/id") across available models first, then all models
-  const matchById = (list: readonly TModel[]): TModel | undefined =>
-    list.find((m) => m.id === query) ??
-    list.find((m) => m.id.toLowerCase() === lower) ??
-    list.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
-
-  return matchById(available) ?? matchById(all);
+  // 2. Match by model id (or canonical "provider/id") strictly within available (auth-configured) models
+  return (
+    available.find((m) => m.id === query) ??
+    available.find((m) => m.id.toLowerCase() === lower) ??
+    available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower)
+  );
 }
 
 class PiAgentSessionAdapter implements AgentSessionAdapter {

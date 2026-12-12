@@ -123,12 +123,16 @@ describe("resolveNodeModel (per-agent model override)", () => {
   ];
   const allModels: ModelCandidate[] = [
     ...availableModels,
-    { provider: "openai", id: "gpt-4.1", name: "GPT-4.1" }
+    { provider: "azure", id: "gpt-5.5", name: "Azure GPT-5.5 (unconfigured)" },
+    { provider: "openai", id: "gpt-4.1", name: "GPT-4.1 (unconfigured)" }
   ];
 
   const lookup: ModelLookup<ModelCandidate> = {
     find(provider, modelId) {
       return allModels.find((m) => m.provider === provider && m.id === modelId);
+    },
+    hasConfiguredAuth(model) {
+      return availableModels.some((m) => m.provider === model.provider && m.id === model.id);
     },
     getAvailable() {
       return availableModels;
@@ -138,20 +142,24 @@ describe("resolveNodeModel (per-agent model override)", () => {
     }
   };
 
-  it("returns undefined when model spec is unset or blank", () => {
+  it("returns undefined when model spec is unset, blank, or inherit/default", () => {
     expect(resolveNodeModel(undefined, lookup)).toBeUndefined();
     expect(resolveNodeModel("   ", lookup)).toBeUndefined();
+    expect(resolveNodeModel("inherit", lookup)).toBeUndefined();
+    expect(resolveNodeModel("default", lookup)).toBeUndefined();
   });
 
-  it("resolves exact and case-insensitive provider/id specs", () => {
+  it("resolves exact and case-insensitive provider/id specs from configured providers", () => {
     expect(resolveNodeModel("amd-gateway/Claude-Opus-5-5", lookup)).toEqual(availableModels[0]);
     expect(resolveNodeModel("AMD-GATEWAY/claude-sonnet-5-5", lookup)).toEqual(availableModels[1]);
   });
 
-  it("resolves by model id alone across available models and falls back to all models", () => {
+  it("resolves by model id alone across available models and NEVER falls back to unconfigured providers like azure", () => {
     expect(resolveNodeModel("Claude-Sonnet-5-5", lookup)).toEqual(availableModels[1]);
     expect(resolveNodeModel("claude-opus-5-5", lookup)).toEqual(availableModels[0]);
-    expect(resolveNodeModel("gpt-4.1", lookup)).toEqual(allModels[3]);
+    expect(resolveNodeModel("gpt-5.5", lookup)).toBeUndefined();
+    expect(resolveNodeModel("azure/gpt-5.5", lookup)).toBeUndefined();
+    expect(resolveNodeModel("gpt-4.1", lookup)).toBeUndefined();
   });
 
   it("handles model IDs that contain a slash", () => {

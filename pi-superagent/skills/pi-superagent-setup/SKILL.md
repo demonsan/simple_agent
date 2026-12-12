@@ -128,13 +128,19 @@ Create `~/.pi/agent` if needed and merge/write `~/.pi/agent/models.json` with th
         {
           "id": "GPT-6.2-Astra",
           "name": "GPT-6.2 Astra",
-          "api": "openai-responses",
+          "api": "openai-completions",
           "baseUrl": "https://llm-api.amd.com/Unified/v1",
           "reasoning": true,
           "input": ["text", "image"],
           "contextWindow": 1050000,
           "maxTokens": 128000,
           "cost": { "input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 10 },
+          "compat": {
+            "maxTokensField": "max_completion_tokens",
+            "supportsDeveloperRole": true,
+            "supportsReasoningEffort": true,
+            "supportsStore": false
+          },
           "thinkingLevelMap": {
             "off": null,
             "minimal": null,
@@ -148,7 +154,7 @@ Create `~/.pi/agent` if needed and merge/write `~/.pi/agent/models.json` with th
         {
           "id": "GPT-6.2-Sol",
           "name": "GPT-6.2 Sol",
-          "api": "openai-responses",
+          "api": "openai-completions",
           "baseUrl": "https://llm-api.amd.com/Unified/v1",
           "reasoning": true,
           "input": ["text", "image"],
@@ -162,6 +168,12 @@ Create `~/.pi/agent` if needed and merge/write `~/.pi/agent/models.json` with th
             "tiers": [
               { "inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5 }
             ]
+          },
+          "compat": {
+            "maxTokensField": "max_completion_tokens",
+            "supportsDeveloperRole": true,
+            "supportsReasoningEffort": true,
+            "supportsStore": false
           },
           "thinkingLevelMap": {
             "off": null,
@@ -249,7 +261,8 @@ Set the default provider and model (and optional default thinking level):
 
 - **`apiKey: "placeholder"` is intentional**: AMD LLM Gateway authenticates via the `Ocp-Apim-Subscription-Key` header (`${AMD_LLM_API_KEY}`), while Pi expects a non-empty `apiKey` field to mark the provider as configured.
 - **Region / entitlement restrictions**: Depending on your network region or key entitlement, Anthropic/Claude models (`Claude-Opus-5-5`, `Claude-Sonnet-5-5`, `Claude-Fable-5-2`) may return a region-blocked or forbidden error. If that happens, switch to `amd-gemini-4-neon/gemini-4-neon`, `amd-gateway/GPT-6.2-Astra`, `amd-gateway/GPT-6.2-Sol`, or `amd-gateway/DeepSeek-V4.1-Flash` using `/model`.
-- **Anthropic vs OpenAI base URL**: Note that `anthropic-messages` models use `https://llm-api.amd.com/Unified` (no `/v1`), whereas `openai-completions` and `openai-responses` models use `https://llm-api.amd.com/Unified/v1`.
+- **Anthropic vs OpenAI base URL**: Note that `anthropic-messages` models use `https://llm-api.amd.com/Unified` (no `/v1`), whereas `openai-completions` models use `https://llm-api.amd.com/Unified/v1`.
+- **Use `openai-completions` (not `openai-responses`) for `GPT-6.2-Astra` & `GPT-6.2-Sol`**: AMD Gateway's `/Unified/v1/responses` endpoint injects `access_programs.cyber`, which causes HTTP 400 (`The access_programs parameter is not enabled for this organization`) when routed to AzureOpenAI backends without that program enabled. Using `openai-completions` (`/Unified/v1/chat/completions`) with `compat: { maxTokensField: "max_completion_tokens", supportsDeveloperRole: true, supportsReasoningEffort: true, supportsStore: false }` avoids the error while preserving streaming, tool calls, and reasoning effort.
 
 ---
 
