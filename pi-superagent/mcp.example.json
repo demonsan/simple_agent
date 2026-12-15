@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "commons_remote": {
+      "url": "https://mcp.example.com/mcp/",
+      "description": "Collection of everyday utilities—research, web search, time zones, calculations, and more."
+    }
+  }
+}
