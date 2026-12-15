@@ -126,8 +126,8 @@ Create `~/.pi/agent` if needed and merge/write `~/.pi/agent/models.json` with th
           }
         },
         {
-          "id": "GPT-6.2-Astra",
-          "name": "GPT-6.2 Astra",
+          "id": "GPT-6.3-Astra",
+          "name": "GPT-6.3 Astra",
           "api": "openai-responses",
           "baseUrl": "https://llm.example.com/gateway/v1",
           "reasoning": true,
@@ -239,16 +239,16 @@ Set the default provider and model (and optional default thinking level):
 
 ```json
 {
-  "defaultProvider": "amd-gemini-4-neon",
-  "defaultModel": "gemini-4-neon",
-  "defaultThinkingLevel": "medium"
+  "defaultProvider": "amd-gateway",
+  "defaultModel": "GPT-6.3-Astra",
+  "defaultThinkingLevel": "high"
 }
 ```
 
 ### 2.4 Known Gateway Caveats
 
 - **`apiKey: "placeholder"` is intentional**: AMD LLM Gateway authenticates via the `Ocp-Apim-Subscription-Key` header (`${AMD_LLM_API_KEY}`), while Pi expects a non-empty `apiKey` field to mark the provider as configured.
-- **Region / entitlement restrictions**: Depending on your network region or key entitlement, Anthropic/Claude models (`Claude-Opus-5-5`, `Claude-Sonnet-5-5`, `Claude-Fable-5-2`) may return a region-blocked or forbidden error. If that happens, switch to `amd-gemini-4-neon/gemini-4-neon`, `amd-gateway/GPT-6.2-Astra`, `amd-gateway/GPT-6.2-Sol`, or `amd-gateway/DeepSeek-V4.1-Flash` using `/model`.
+- **Region / entitlement restrictions**: Depending on your network region or key entitlement, Anthropic/Claude models (`Claude-Opus-5-5`, `Claude-Sonnet-5-5`, `Claude-Fable-5-2`) may return a region-blocked or forbidden error. If that happens, switch to `amd-gemini-4-neon/gemini-4-neon`, `amd-gateway/GPT-6.3-Astra`, `amd-gateway/GPT-6.2-Sol`, or `amd-gateway/DeepSeek-V4.1-Flash` using `/model`.
 - **Anthropic vs OpenAI base URL**: Note that `anthropic-messages` models use `https://llm.example.com/gateway` (no `/v1`), whereas `openai-completions` and `openai-responses` models use `https://llm.example.com/gateway/v1`.
 
 ---

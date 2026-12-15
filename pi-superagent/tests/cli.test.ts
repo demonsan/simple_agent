@@ -94,9 +94,9 @@ const SAMPLE_MODELS: PiModelInfo[] = [
   },
   {
     provider: "amd-gateway",
-    id: "GPT-6.2-Astra",
-    name: "GPT-6.2 Astra",
-    spec: "amd-gateway/GPT-6.2-Astra"
+    id: "GPT-6.3-Astra",
+    name: "GPT-6.3 Astra",
+    spec: "amd-gateway/GPT-6.3-Astra"
   }
 ];
 
@@ -176,7 +176,7 @@ describe("CLI autocomplete provider", () => {
         expect.arrayContaining([
           "amd-gateway/Claude-Opus-5-5",
           "amd-gateway/Claude-Sonnet-5-5",
-          "amd-gateway/GPT-6.2-Astra",
+          "amd-gateway/GPT-6.3-Astra",
           "list"
         ])
       );
@@ -208,7 +208,7 @@ describe("CLI slash commands (/model, /reload, /status, /clear)", () => {
       // /model list -> lists without opening selector
       const modelList = await executeSlashCommand(orch, "/model list", ctx);
       expect(modelList.action).toBeUndefined();
-      expect(modelList.output).toContain("amd-gateway/GPT-6.2-Astra");
+      expect(modelList.output).toContain("amd-gateway/GPT-6.3-Astra");
 
       // /model <id> -> switches active model
       const modelSwitch = await executeSlashCommand(orch, "/model Claude-Sonnet-5-5", ctx);
@@ -248,9 +248,9 @@ describe("CLI slash commands (/model, /reload, /status, /clear)", () => {
   });
 
   it("resolves model queries accurately", () => {
-    const exact = resolveModelQuery(SAMPLE_MODELS, "amd-gateway/GPT-6.2-Astra");
+    const exact = resolveModelQuery(SAMPLE_MODELS, "amd-gateway/GPT-6.3-Astra");
     expect(exact.ok).toBe(true);
-    if (exact.ok) expect(exact.model.id).toBe("GPT-6.2-Astra");
+    if (exact.ok) expect(exact.model.id).toBe("GPT-6.3-Astra");
 
     const byId = resolveModelQuery(SAMPLE_MODELS, "claude-opus-5-5");
     expect(byId.ok).toBe(true);
