@@ -1,9 +1,32 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentNode, ExperimentRecord, OutboxMessage } from "../core/model.js";
 import { makeId, nowIso, slugify } from "../core/ids.js";
 
 export type MemorySection = "instructions" | "user_notes" | "knowledge" | "progress" | "tasks";
+export type MemoryReadSection = MemorySection | "past_messages";
+export const DEFAULT_CONTEXT_ENVELOPE_BYTES = 8192;
+
+type ContextOptions = { agentId: string; isOrchestrator: boolean; pastMessages?: OutboxMessage[] };
+type ContextSection = { key: MemoryReadSection; heading: string; body: string };
+
+export function computeContextDigests(sections: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(sections).map(([key, body]) => [key, createHash("sha256").update(body).digest("hex")]));
+}
+
+export function formatRecentMessages(messages: OutboxMessage[]): string {
+  return messages.map((m) => `- [${m.createdAt}] (${m.level}) ${m.title}: ${m.body.replace(/\s+/g, " ").slice(0, 160)}`).join("\n");
+}
+
+function trimToBytes(value: string, budget: number): string {
+  const bytes = Buffer.from(value);
+  let end = Math.min(bytes.length, budget);
+  while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+  const prefix = bytes.subarray(0, end).toString("utf8");
+  const line = prefix.lastIndexOf("\n");
+  return (line >= prefix.length * 0.75 ? prefix.slice(0, line) : prefix).trimEnd();
+}
 
 export interface MemoryIndexEntry {
   slug: string;
@@ -177,63 +200,74 @@ export class MemoryStore {
 
   // ---- Context Assembly (lean overhead for prompt caching) ----
 
-  buildContextPrompt(options: {
-    agentId: string;
-    isOrchestrator: boolean;
-    pastMessages?: OutboxMessage[];
-  }): string {
-    const sections: string[] = [];
-
-    const instructions = this.readInstructions().trim();
-    if (instructions) {
-      sections.push(`## Persistent User Instructions\n${instructions}`);
-    }
-
-    const notes = this.listUserNotes();
-    if (notes.length > 0) {
-      sections.push(
-        `## User Notes Index (pull details with sa_memory_read section='user_notes')\n` +
-          notes.map((n) => `- ${n.slug}: ${n.summary}`).join("\n")
-      );
-    }
-
-    const knowledge = this.listKnowledgeEntries();
-    if (knowledge.length > 0) {
-      sections.push(
-        `## Knowledge Index (pull details with sa_memory_read section='knowledge')\n` +
-          knowledge.map((k) => `- ${k.slug}: ${k.summary}`).join("\n")
-      );
-    }
-
+  private contextSections(options: ContextOptions): ContextSection[] {
+    const index = (entries: MemoryIndexEntry[]) => entries.map((e) => `- ${e.slug}: ${e.summary}`).join("\n");
+    const sections: ContextSection[] = [
+      { key: "instructions", heading: "Persistent User Instructions", body: this.readInstructions().trim() },
+      { key: "user_notes", heading: "User Notes Index (pull details with sa_memory_read section='user_notes')", body: index(this.listUserNotes()) },
+      { key: "knowledge", heading: "Knowledge Index (pull details with sa_memory_read section='knowledge')", body: index(this.listKnowledgeEntries()) }
+    ];
     if (options.isOrchestrator) {
-      const tasks = this.listTaskProgressEntries();
-      if (tasks.length > 0) {
-        sections.push(
-          `## Task Progress Index (pull details with sa_memory_read section='tasks' topic='<agentId>')\n` +
-            tasks.map((t) => `- ${t.slug}: ${t.summary}`).join("\n")
-        );
-      }
-
-      const past = options.pastMessages ?? [];
-      if (past.length > 0) {
-        sections.push(
-          `## Recent Messages Sent to Human (do not repeat these)\n` +
-            past
-              .map(
-                (m) =>
-                  `- [${m.createdAt}] (${m.level}) ${m.title}: ${m.body.replace(/\s+/g, " ").slice(0, 160)}`
-              )
-              .join("\n")
-        );
-      }
+      sections.push(
+        { key: "tasks", heading: "Task Progress Index (pull details with sa_memory_read section='tasks' topic='<agentId>')", body: index(this.listTaskProgressEntries()) },
+        { key: "past_messages", heading: "Recent Messages Sent to Human (do not repeat these)", body: formatRecentMessages(options.pastMessages ?? []) }
+      );
     }
+    sections.push({ key: "progress", heading: "Your Saved Progress Checkpoint", body: this.readAgentProgress(options.agentId).trim() });
+    return sections;
+  }
 
-    const ownProgress = this.readAgentProgress(options.agentId).trim();
-    if (ownProgress) {
-      sections.push(`## Your Saved Progress Checkpoint\n${ownProgress}`);
+  computeContextDigests(options: ContextOptions): Record<string, string> {
+    return this.digestSections(this.contextSections(options));
+  }
+
+  private digestSections(sections: ContextSection[]): Record<string, string> {
+    return computeContextDigests(Object.fromEntries(sections.filter(({ body }) => body).map(({ key, body }) => [key, body])));
+  }
+
+  buildContextPrompt(options: ContextOptions & { previousDigests?: Record<string, string> }, previousDigests = options.previousDigests): string {
+    return this.buildContextEnvelope(options, previousDigests).prompt;
+  }
+
+  buildContextEnvelope(options: ContextOptions, previousDigests?: Record<string, string>): { prompt: string; digests: Record<string, string>; changed: boolean } {
+    const sections = this.contextSections(options);
+    const digests = this.digestSections(sections);
+    let changed = false;
+    const parts = sections.flatMap(({ key, heading, body }) => {
+      const digest = digests[key];
+      const prior = previousDigests?.[key];
+      if (!digest && !prior) return [];
+      if (digest !== prior) changed = true;
+      const fixed = `## ${heading}\n`;
+      if (!digest || digest === prior) {
+        return [{ fixed: fixed + (digest ? `[unchanged digest:${digest.slice(0, 8)}]` : "[removed]"), body: "", pointer: "" }];
+      }
+      return [{ fixed, body, pointer: `[truncated; read the rest with sa_memory_read section='${key}']` }];
+    });
+    const bytes = Buffer.byteLength;
+    const full = parts.map(({ fixed, body }) => fixed + body).join("\n\n");
+    if (bytes(full) <= DEFAULT_CONTEXT_ENVELOPE_BYTES) return { prompt: full, digests, changed };
+
+    // Reserve headers and recovery pointers before dividing preview space among changed sections.
+    let remaining = DEFAULT_CONTEXT_ENVELOPE_BYTES -
+      parts.reduce((total, { fixed, pointer }) => total + bytes(fixed) + bytes(pointer) + (pointer ? 1 : 0), 0) -
+      Math.max(0, parts.length - 1) * 2;
+    const allocations = new Map<typeof parts[number], number>();
+    const growing = parts.filter(({ body }) => body).sort((a, b) => bytes(a.body) - bytes(b.body));
+    for (const [i, part] of growing.entries()) {
+      const allowance = Math.floor(remaining / (growing.length - i));
+      const length = bytes(part.body);
+      allocations.set(part, Math.min(allowance, length));
+      remaining -= Math.min(allowance, length);
+      if (length <= allowance) remaining += bytes(part.pointer) + 1;
     }
-
-    return sections.join("\n\n");
+    const prompt = parts.map((part) => {
+      const allowance = allocations.get(part) ?? 0;
+      if (bytes(part.body) <= allowance) return part.fixed + part.body;
+      const preview = trimToBytes(part.body, allowance);
+      return part.fixed + (preview ? preview + "\n" : "") + part.pointer;
+    }).join("\n\n");
+    return { prompt, digests, changed };
   }
 
   // ---- Dreaming Support (curate, deduplicate, synthesize across sessions) ----

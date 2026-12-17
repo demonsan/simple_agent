@@ -8,10 +8,14 @@ import type {
   InboxEvent,
   OutboxMessage,
   PolicyDoc,
+  PersistedScopeLease,
   ScopeLease,
+  ScopeLeaseFence,
   TimerRecord
 } from "../core/model.js";
-import { isAgentActive } from "../core/model.js";
+import { DEFAULT_SCOPE_LEASE_TTL_MS, isAgentActive } from "../core/model.js";
+import type { ProgressClass, ProgressObservation } from "../core/progress-fuse.js";
+import type { ResumeCondition, ResumeWait } from "../core/resume-conditions.js";
 import { nowIso } from "../core/ids.js";
 
 export interface UsageRecord {
@@ -128,6 +132,27 @@ function readInboxRow(row: InboxRow): InboxEvent & { attempts: number; maxAttemp
   };
 }
 
+type ResumeWaitRow = {
+  id: string; agent_id: string; condition_type: ResumeCondition["type"]; condition_target: string;
+  message: string; status: ResumeWait["status"]; created_at: number; fired_at: number | null;
+  baseline: string | null; condition_met: number;
+};
+
+function readResumeWait(row: ResumeWaitRow): ResumeWait {
+  return {
+    id: row.id, agentId: row.agent_id, condition: { type: row.condition_type, target: row.condition_target },
+    message: row.message, status: row.status, createdAt: row.created_at, firedAt: row.fired_at,
+    baseline: row.baseline, conditionMet: !!row.condition_met
+  };
+}
+
+function readScopeLease(row: { data: string; active: number; expires_at: number | null; lease_epoch: number }): PersistedScopeLease {
+  return {
+    ...(JSON.parse(row.data) as ScopeLease), active: !!row.active,
+    expiresAt: row.expires_at, leaseEpoch: row.lease_epoch
+  };
+}
+
 export class SuperAgentStore {
   private readonly db: DatabaseSync;
   private txDepth = 0;
@@ -209,6 +234,47 @@ export class SuperAgentStore {
       CREATE INDEX IF NOT EXISTS idx_leases_active ON scope_leases(active, repo_root);
       CREATE INDEX IF NOT EXISTS idx_leases_agent ON scope_leases(agent_id);
 
+      CREATE TABLE IF NOT EXISTS progress_observations (
+        seq INTEGER PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        progress_class TEXT,
+        fingerprint TEXT NOT NULL,
+        identical_streak INTEGER NOT NULL,
+        unchanged_streak INTEGER NOT NULL,
+        fuse_triggered INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_progress_agent ON progress_observations(agent_id, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS resume_waits (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        condition_type TEXT NOT NULL,
+        condition_target TEXT NOT NULL,
+        message TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        fired_at INTEGER,
+        baseline TEXT,
+        condition_met INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_resume_pending ON resume_waits(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_resume_target ON resume_waits(condition_target, status, condition_type);
+
+      CREATE TRIGGER IF NOT EXISTS mark_resume_agent_transition AFTER UPDATE OF status ON agents
+      WHEN NEW.status <> OLD.status AND NEW.status IN ('idle', 'completed', 'stopped', 'failed')
+      BEGIN
+        UPDATE resume_waits SET condition_met = 1
+        WHERE status = 'pending' AND condition_target = NEW.id
+          AND (condition_type = 'agent_idle' OR (condition_type = 'agent_done' AND NEW.status <> 'idle'));
+      END;
+      CREATE TRIGGER IF NOT EXISTS mark_resume_agent_created AFTER INSERT ON agents
+      WHEN NEW.status IN ('idle', 'completed', 'stopped', 'failed')
+      BEGIN
+        UPDATE resume_waits SET condition_met = 1
+        WHERE status = 'pending' AND condition_target = NEW.id
+          AND (condition_type = 'agent_idle' OR (condition_type = 'agent_done' AND NEW.status <> 'idle'));
+      END;
+
       CREATE TABLE IF NOT EXISTS policy (
         version INTEGER PRIMARY KEY,
         updated_at TEXT NOT NULL,
@@ -263,6 +329,17 @@ export class SuperAgentStore {
         if (!columns.has(name)) this.db.exec(`ALTER TABLE inbox ADD COLUMN ${name} ${type}`);
       }
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_lease ON inbox(status, lease_until)");
+      const leaseColumns = new Set(this.db.prepare("PRAGMA table_info(scope_leases)").all().map((row) => row.name));
+      if (!leaseColumns.has("expires_at")) {
+        this.db.exec("ALTER TABLE scope_leases ADD COLUMN expires_at INTEGER");
+        this.db.prepare("UPDATE scope_leases SET expires_at = ? WHERE active = 1").run(Date.now() + DEFAULT_SCOPE_LEASE_TTL_MS);
+      }
+      if (!leaseColumns.has("lease_epoch")) {
+        this.db.exec("ALTER TABLE scope_leases ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 1");
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_scope_expiry ON scope_leases(active, expires_at)");
+      const maxEpoch = Number(this.db.prepare("SELECT max(lease_epoch) AS epoch FROM scope_leases").get()?.epoch ?? 0);
+      this.db.prepare("INSERT OR IGNORE INTO kv (key, value) VALUES ('scope-lease-epoch', ?)").run(String(maxEpoch));
     });
   }
 
@@ -357,6 +434,8 @@ export class SuperAgentStore {
       const res = this.db.prepare("DELETE FROM agents WHERE id = ?").run(agentId);
       this.db.prepare("DELETE FROM scope_leases WHERE agent_id = ?").run(agentId);
       this.db.prepare("DELETE FROM approvals WHERE agent_id = ?").run(agentId);
+      this.db.prepare("DELETE FROM progress_observations WHERE agent_id = ?").run(agentId);
+      this.db.prepare("DELETE FROM resume_waits WHERE agent_id = ?").run(agentId);
       this.db
         .prepare(
           "DELETE FROM inbox WHERE status IN ('pending', 'processing') AND json_extract(data, '$.targetAgentId') = ?"
@@ -434,6 +513,14 @@ export class SuperAgentStore {
     return this.db.prepare(`
       SELECT 1 FROM inbox WHERE status IN ('processing', 'pending') AND json_extract(data, '$.targetAgentId') = ? LIMIT 1
     `).get(agentId) !== undefined;
+  }
+
+  countInboxWork(agentId: string): number {
+    return Number(this.db.prepare(`
+      SELECT count(*) AS count FROM inbox
+      WHERE status IN ('pending', 'processing') AND coalesce(json_extract(data, '$.targetAgentId'), 'root') = ?
+        AND json_extract(data, '$.payload.admissionCheck.kind') IS NULL
+    `).get(agentId)?.count ?? 0);
   }
 
   /** Claim the next eligible event, prioritizing human input. The attempt number fences late writers. */
@@ -590,6 +677,58 @@ export class SuperAgentStore {
     return true;
   }
 
+  // ---- Dependency waits ----
+
+  insertResumeWait(wait: ResumeWait): void {
+    this.db.prepare(`
+      INSERT INTO resume_waits (id, agent_id, condition_type, condition_target, message, status, created_at, fired_at, baseline, condition_met)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(wait.id, wait.agentId, wait.condition.type, wait.condition.target, wait.message,
+      wait.status, wait.createdAt, wait.firedAt, wait.baseline, +wait.conditionMet);
+  }
+
+  getResumeWait(id: string): ResumeWait | undefined {
+    const row = this.db.prepare("SELECT * FROM resume_waits WHERE id = ?").get(id) as ResumeWaitRow | undefined;
+    return row && readResumeWait(row);
+  }
+
+  listPendingResumeWaits(): ResumeWait[] {
+    const rows = this.db.prepare("SELECT * FROM resume_waits WHERE status = 'pending' ORDER BY created_at, id").all() as ResumeWaitRow[];
+    return rows.map(readResumeWait);
+  }
+
+  markResumeWaitFired(id: string, now: number): boolean {
+    return Number(this.db.prepare("UPDATE resume_waits SET status = 'fired', fired_at = ? WHERE id = ? AND status = 'pending'")
+      .run(now, id).changes) > 0;
+  }
+
+  resetResumeFileBaseline(id: string): void {
+    this.db.prepare("UPDATE resume_waits SET baseline = NULL WHERE id = ? AND status = 'pending' AND baseline IS NOT NULL").run(id);
+  }
+
+  // ---- Progress observations ----
+
+  getLatestProgressObservation(agentId: string): ProgressObservation | undefined {
+    const row = this.db.prepare("SELECT * FROM progress_observations WHERE agent_id = ? ORDER BY seq DESC LIMIT 1").get(agentId);
+    return row && {
+      fingerprint: String(row.fingerprint), identicalStreak: Number(row.identical_streak),
+      unchangedStreak: Number(row.unchanged_streak), repeatFuseTriggered: !!row.fuse_triggered
+    };
+  }
+
+  addProgressObservation(agentId: string, progressClass: ProgressClass | undefined, observation: ProgressObservation): void {
+    this.db.prepare(`
+      INSERT INTO progress_observations (agent_id, progress_class, fingerprint, identical_streak, unchanged_streak, fuse_triggered)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(agentId, progressClass ?? null, observation.fingerprint, observation.identicalStreak,
+      observation.unchangedStreak, +observation.repeatFuseTriggered);
+    this.db.prepare(`
+      DELETE FROM progress_observations WHERE agent_id = ? AND seq < (
+        SELECT seq FROM progress_observations WHERE agent_id = ? ORDER BY seq DESC LIMIT 1 OFFSET 31
+      )
+    `).run(agentId, agentId);
+  }
+
   // ---- Approvals (Deferred Tool Calls) ----
 
   saveApproval(req: ApprovalRequest): void {
@@ -661,43 +800,95 @@ export class SuperAgentStore {
 
   // ---- Scope Leases ----
 
-  saveScopeLease(lease: ScopeLease): void {
-    this.db
-      .prepare(
-        `
-      INSERT INTO scope_leases (id, agent_id, repo_root, active, data)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        active = excluded.active,
-        data = excluded.data
-    `
-      )
-      .run(lease.id, lease.agentId, lease.repoRoot, lease.active ? 1 : 0, JSON.stringify(lease));
+  /** Create a new lease, or update a current lease only with its original fence. */
+  saveScopeLease(lease: ScopeLease, now = Date.now()): PersistedScopeLease | undefined {
+    return this.atomic(() => {
+      const { id, agentId, repoRoot, active } = lease;
+      const known = this.db.prepare("SELECT active, expires_at, lease_epoch FROM scope_leases WHERE id = ?").get(id);
+      if (known) {
+        if (!known.active || lease.leaseEpoch !== known.lease_epoch ||
+          (known.expires_at != null && Number(known.expires_at) < now)) return;
+        const saved: PersistedScopeLease = {
+          ...lease, leaseEpoch: Number(known.lease_epoch),
+          expiresAt: lease.expiresAt === undefined ? known.expires_at as number | null : lease.expiresAt
+        };
+        const updated = this.db.prepare(`
+          UPDATE scope_leases SET active = ?, expires_at = ?, data = ?
+          WHERE id = ? AND agent_id = ? AND repo_root = ? AND lease_epoch = ?
+        `).run(+active, saved.expiresAt, JSON.stringify(saved), id, agentId, repoRoot, saved.leaseEpoch);
+        return updated.changes ? saved : undefined;
+      }
+      if (lease.leaseEpoch !== undefined) return;
+      const epoch = this.db.prepare(`
+        UPDATE kv SET value = CAST(value AS INTEGER) + 1 WHERE key = 'scope-lease-epoch' RETURNING value
+      `).get();
+      const saved: PersistedScopeLease = {
+        ...lease, leaseEpoch: Number(epoch!.value),
+        expiresAt: lease.expiresAt === undefined ? now + DEFAULT_SCOPE_LEASE_TTL_MS : lease.expiresAt
+      };
+      this.db.prepare(`
+        INSERT INTO scope_leases (id, agent_id, repo_root, active, data, expires_at, lease_epoch)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, agentId, repoRoot, +active, JSON.stringify(saved), saved.expiresAt, saved.leaseEpoch);
+      return saved;
+    });
   }
 
-  listActiveScopeLeases(repoRoot?: string): ScopeLease[] {
-    const rows = (
-      repoRoot
-        ? this.db
-            .prepare("SELECT data FROM scope_leases WHERE active = 1 AND repo_root = ?")
-            .all(repoRoot)
-        : this.db.prepare("SELECT data FROM scope_leases WHERE active = 1").all()
-    ) as Array<{ data: string }>;
-    return rows.map((r) => JSON.parse(r.data) as ScopeLease);
+  listActiveScopeLeases(repoRoot?: string, now = Date.now(), agentId?: string): PersistedScopeLease[] {
+    const rows = this.db.prepare(`
+      SELECT data, active, expires_at, lease_epoch FROM scope_leases
+      WHERE active = 1 AND (expires_at IS NULL OR expires_at >= ?)
+        AND (? IS NULL OR repo_root = ?) AND (? IS NULL OR agent_id = ?)
+    `).all(now, repoRoot ?? null, repoRoot ?? null, agentId ?? null, agentId ?? null);
+    return (rows as Parameters<typeof readScopeLease>[0][]).map(readScopeLease);
   }
 
-  releaseAgentScopeLeases(agentId: string): number {
-    const rows = this.db
-      .prepare("SELECT id, data FROM scope_leases WHERE agent_id = ? AND active = 1")
-      .all(agentId) as Array<{ id: string; data: string }>;
-    for (const row of rows) {
-      const lease = JSON.parse(row.data) as ScopeLease;
-      lease.active = false;
-      this.db
-        .prepare("UPDATE scope_leases SET active = 0, data = ? WHERE id = ?")
-        .run(JSON.stringify(lease), row.id);
+  listExpiredWriteScopeLeases(agentId: string, now = Date.now()): PersistedScopeLease[] {
+    const rows = this.db.prepare(`
+      SELECT data, active, expires_at, lease_epoch FROM scope_leases
+      WHERE agent_id = ? AND expires_at < ? AND json_extract(data, '$.mode') = 'write'
+    `).all(agentId, now);
+    return (rows as Parameters<typeof readScopeLease>[0][]).map(readScopeLease);
+  }
+
+  scopeLeasesAreCurrent(agentId: string, fences: readonly ScopeLeaseFence[], now = Date.now()): boolean {
+    if (!fences.length) return true;
+    const check = this.db.prepare(`
+      SELECT 1 FROM scope_leases WHERE id = ? AND agent_id = ? AND lease_epoch = ?
+        AND active = 1 AND (expires_at IS NULL OR expires_at >= ?)
+    `);
+    return fences.every(({ id, leaseEpoch }) => check.get(id, agentId, leaseEpoch, now) !== undefined);
+  }
+
+  renewAgentScopeLeases(agentId: string, fences: readonly ScopeLeaseFence[], now = Date.now()): boolean {
+    if (!fences.length) return true;
+    return this.atomic(() => {
+      if (!this.scopeLeasesAreCurrent(agentId, fences, now)) return false;
+      const renew = this.db.prepare(`
+        UPDATE scope_leases SET expires_at = max(expires_at, ?)
+        WHERE id = ? AND agent_id = ? AND lease_epoch = ? AND active = 1 AND expires_at >= ?
+      `);
+      for (const { id, leaseEpoch } of fences) renew.run(now + DEFAULT_SCOPE_LEASE_TTL_MS, id, agentId, leaseEpoch, now);
+      return true;
+    });
+  }
+
+  expireScopeLeases(now = Date.now()): number {
+    return Number(this.db.prepare("UPDATE scope_leases SET active = 0 WHERE active = 1 AND expires_at < ?").run(now).changes);
+  }
+
+  /** Omit fences only for trusted lifecycle cleanup of the entire agent. */
+  releaseAgentScopeLeases(agentId: string, fences?: readonly ScopeLeaseFence[], now = Date.now()): number {
+    if (fences === undefined) {
+      return Number(this.db.prepare("UPDATE scope_leases SET active = 0 WHERE agent_id = ? AND active = 1").run(agentId).changes);
     }
-    return rows.length;
+    return this.atomic(() => {
+      const release = this.db.prepare(`
+        UPDATE scope_leases SET active = 0 WHERE agent_id = ? AND id = ? AND lease_epoch = ?
+          AND active = 1 AND (expires_at IS NULL OR expires_at >= ?)
+      `);
+      return fences.reduce((count, { id, leaseEpoch }) => count + Number(release.run(agentId, id, leaseEpoch, now).changes), 0);
+    });
   }
 
   // ---- Policy ----

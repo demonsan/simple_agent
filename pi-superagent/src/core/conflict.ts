@@ -103,12 +103,17 @@ export interface ScopeConflictReport {
   advisoryOverlaps: ConflictDetail[];
 }
 
+export function isScopeLeaseCurrent(lease: ScopeLease, now: number): boolean {
+  return lease.active && (lease.expiresAt == null || lease.expiresAt >= now);
+}
+
 export function detectScopeConflicts(
   repoRoot: string,
   requestedPatterns: string[],
   mode: "write" | "read",
   activeLeases: ScopeLease[],
-  excludeAgentIds?: string | string[]
+  excludeAgentIds?: string | string[],
+  now = Date.now()
 ): ScopeConflictReport {
   const canonicalRoot = path.resolve(repoRoot);
   const excluded = new Set(
@@ -118,7 +123,7 @@ export function detectScopeConflicts(
   const advisoryOverlaps: ConflictDetail[] = [];
 
   for (const lease of activeLeases) {
-    if (!lease.active) continue;
+    if (!isScopeLeaseCurrent(lease, now)) continue;
     if (excluded.has(lease.agentId)) continue;
     if (path.resolve(lease.repoRoot) !== canonicalRoot) continue;
 

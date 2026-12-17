@@ -1,3 +1,6 @@
+import type { TimerCheckKind } from "./admission.js";
+import type { ProgressClass } from "./progress-fuse.js";
+
 export type WorkspaceMode = "none" | "shared_ro" | "inherit_parent" | "isolated_worktree";
 
 export type AgentLifecycle = "always_on" | "ticket" | "ephemeral";
@@ -73,6 +76,9 @@ export interface AgentReport {
   kind: "progress" | "milestone" | "ready" | "blocked" | "failed";
   summary: string;
   details?: Record<string, unknown>;
+  progressClass?: ProgressClass;
+  fingerprint?: string;
+  repeatFuseTriggered?: boolean;
   at: string;
 }
 
@@ -137,6 +143,8 @@ export interface TimerRecord {
   payload: Record<string, unknown>;
   dueAt: string;
   intervalMs?: number;
+  checkKind?: TimerCheckKind;
+  trackedArtifacts?: string[];
   status: "active" | "fired" | "cancelled";
   createdAt: string;
 }
@@ -166,6 +174,13 @@ export interface OutboxMessage {
   deliveredAt?: string;
 }
 
+export const DEFAULT_SCOPE_LEASE_TTL_MS = 30 * 60 * 1000;
+
+export interface ScopeLeaseFence {
+  id: string;
+  leaseEpoch: number;
+}
+
 export interface ScopeLease {
   id: string;
   agentId: string;
@@ -175,7 +190,11 @@ export interface ScopeLease {
   mode: "write" | "read";
   active: boolean;
   createdAt: string;
+  expiresAt?: number | null;
+  leaseEpoch?: number;
 }
+
+export type PersistedScopeLease = ScopeLease & ScopeLeaseFence & { expiresAt: number | null };
 
 export interface PolicyDoc {
   version: number;

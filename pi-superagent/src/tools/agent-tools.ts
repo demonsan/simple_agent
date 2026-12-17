@@ -7,12 +7,19 @@ import type {
   Blueprint,
   Capabilities,
   ExperimentRecord,
-  ScopeLease,
+  PersistedScopeLease,
+  ScopeLeaseFence,
   ThinkingLevel,
   TimerRecord,
   WorkspaceMode
 } from "../core/model.js";
 import type { ScopeConflictReport } from "../core/conflict.js";
+import type { TimerCheckKind } from "../core/admission.js";
+import { PROGRESS_CLASSES, type ProgressObservationOptions } from "../core/progress-fuse.js";
+import type { ResumeWait } from "../core/resume-conditions.js";
+import type { MemoryReadSection } from "../memory/memory.js";
+
+export type ReportResult = { ok: boolean; fingerprint?: string; repeatFuseTriggered?: boolean };
 
 const idempotencyKey = Type.Optional(Type.String({ description: "Reuse the same key when retrying this operation." }));
 
@@ -57,8 +64,9 @@ export interface ToolHost {
     kind: "progress" | "milestone" | "ready" | "blocked" | "failed",
     summary: string,
     details?: Record<string, unknown>,
-    idempotencyKey?: string
-  ): Promise<{ ok: boolean }>;
+    idempotencyKey?: string,
+    observation?: ProgressObservationOptions
+  ): Promise<ReportResult>;
   requestApproval(
     agentId: string,
     action: string,
@@ -71,8 +79,9 @@ export interface ToolHost {
     repoRoot: string,
     patterns: string[],
     mode: "write" | "read"
-  ): { ok: boolean; lease?: ScopeLease; conflicts?: ScopeConflictReport };
-  releaseScope(agentId: string): { released: number };
+  ): { ok: boolean; lease?: PersistedScopeLease; conflicts?: ScopeConflictReport; error?: string };
+  releaseScope(agentId: string, fences?: ScopeLeaseFence[]): { released: number };
+  scopeWriteError(agentId: string): string | undefined;
   registerBlueprint(
     agentId: string,
     input: {
@@ -102,13 +111,16 @@ export interface ToolHost {
       intervalMs?: number;
       label: string;
       message: string;
+      checkKind?: TimerCheckKind;
+      trackedArtifacts?: string[];
     }
   ): TimerRecord;
   cancelTimer(timerId: string): boolean;
+  waitCondition(agentId: string, resumeWhen: string, message: string, idempotencyKey?: string): ResumeWait;
   updatePolicy(agentId: string, instructions: string): Promise<{ version: number; notifiedAgents: number }>;
   readMemory(
     agentId: string,
-    section: "instructions" | "user_notes" | "progress" | "knowledge" | "tasks",
+    section: MemoryReadSection,
     topic?: string
   ): string;
   writeMemory(
@@ -153,6 +165,11 @@ function jsonResult(data: unknown) {
  */
 export function createAgentToolsExtension(node: AgentNode, host: ToolHost): ExtensionFactory {
   return (pi: ExtensionAPI) => {
+    pi.on("tool_call", (event) => {
+      if (!["edit", "write", "bash", "powershell", "sa_sim_run"].includes(event.toolName)) return;
+      const reason = host.scopeWriteError(node.id);
+      if (reason) return { block: true, reason };
+    });
     const caps = node.capabilities;
 
     // 1. Always available: inspect tree, report, handback, memory, ledger, scope, approval
@@ -200,10 +217,13 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
         ]),
         summary: Type.String({ description: "Concise summary of the outcome or current state." }),
         details: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+        progressClass: Type.Optional(Type.Union(PROGRESS_CLASSES.map((value) => Type.Literal(value)))),
+        fingerprintKeys: Type.Optional(Type.Array(Type.String(), { description: "Select stable top-level details keys for repeat detection. The summary is always included." })),
         idempotencyKey
       }),
       execute: async (id, params) => {
-        const res = await host.report(node.id, params.kind, params.summary, params.details, params.idempotencyKey ?? id);
+        const { progressClass, fingerprintKeys } = params;
+        const res = await host.report(node.id, params.kind, params.summary, params.details, params.idempotencyKey ?? id, { progressClass, fingerprintKeys });
         return jsonResult(res);
       }
     });
@@ -266,9 +286,11 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
     pi.registerTool({
       name: "sa_release_scope",
       label: "Release Scope Leases",
-      description: "Release all active path scope leases held by this agent.",
-      parameters: Type.Object({}),
-      execute: async () => jsonResult(host.releaseScope(node.id))
+      description: "Release this turn's path scope leases, or specify the exact lease IDs and epochs to release.",
+      parameters: Type.Object({
+        leases: Type.Optional(Type.Array(Type.Object({ id: Type.String(), leaseEpoch: Type.Integer({ minimum: 1 }) })))
+      }),
+      execute: async (_id, params) => jsonResult(host.releaseScope(node.id, params.leases))
     });
 
     pi.registerTool({
@@ -282,7 +304,8 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
           Type.Literal("user_notes"),
           Type.Literal("progress"),
           Type.Literal("knowledge"),
-          Type.Literal("tasks")
+          Type.Literal("tasks"),
+          Type.Literal("past_messages")
         ]),
         topic: Type.Optional(
           Type.String({ description: "Slug/topic for user_notes, knowledge, or agentId for tasks (omit to read index)." })
@@ -383,9 +406,23 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
         delayMs: Type.Number({ description: "Delay in milliseconds until the timer fires." }),
         intervalMs: Type.Optional(Type.Number({ description: "Recurrence interval in ms for schedule timers." })),
         label: Type.String(),
-        message: Type.String()
+        message: Type.String(),
+        checkKind: Type.Optional(Type.Union([Type.Literal("heartbeat"), Type.Literal("monitor")])),
+        trackedArtifacts: Type.Optional(Type.Array(Type.String(), { description: "File paths to watch for changes. Relative paths are resolved in your workspace." }))
       }),
       execute: async (_id, params) => jsonResult(host.setTimer(node.id, params))
+    });
+
+    pi.registerTool({
+      name: "sa_wait_condition",
+      label: "Wait for Condition",
+      description: "Register a one-time wakeup. This tool returns immediately so you can end your current turn.",
+      parameters: Type.Object({
+        resumeWhen: Type.String({ description: "agent_done:<agentId>, agent_idle:<agentId>, file_changed:<path>, or resume_at:<ISO or milliseconds>" }),
+        message: Type.String(),
+        idempotencyKey
+      }),
+      execute: async (id, params) => jsonResult(host.waitCondition(node.id, params.resumeWhen, params.message, params.idempotencyKey ?? id))
     });
 
     pi.registerTool({
