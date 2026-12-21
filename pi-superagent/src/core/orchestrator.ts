@@ -30,6 +30,7 @@ import {
 import { BlueprintRegistry } from "./registry.js";
 import { BillingService } from "../billing/billing.js";
 import { canWriteMemorySection, MemoryStore, type MemoryReadSection, type MemorySection } from "../memory/memory.js";
+import { MemoryGitSync, type MemorySyncAction, type MemorySyncConfig, type MemorySyncResult } from "../memory/git-sync.js";
 import { detectGitRepoRoot, runDockerSim, WorktreeManager } from "../resources/worktree.js";
 import type {
   AgentSessionAdapter,
@@ -101,8 +102,9 @@ export interface PruneAgentsResult {
   error?: string;
 }
 
-export interface OrchestratorConfig {
+export interface SuperAgentConfig {
   stateDir: string;
+  memorySync?: MemorySyncConfig;
   dbPath?: string;
   blueprintsDir?: string;
   writableBlueprintsDir?: string;
@@ -120,6 +122,8 @@ export interface OrchestratorConfig {
   onAgentTurnComplete?: (agentId: string) => void;
 }
 
+export type OrchestratorConfig = SuperAgentConfig;
+
 const DEFAULT_ROOT_PROMPT = `You are the Root SuperAgent (always-on orchestrator) running on Pi Runtime.
 Your job is to orchestrate parallel, dynamically-extensible Agent Teams without hardcoding roles:
 1. Analyze human instructions (including jumping instructions, priority shifts, new unrelated tasks, and global constraints).
@@ -136,6 +140,7 @@ export class SuperAgentOrchestrator implements ToolHost {
   readonly registry: BlueprintRegistry;
   readonly worktrees: WorktreeManager;
   readonly memory: MemoryStore;
+  private readonly memoryGit: MemoryGitSync;
   readonly billing: BillingService;
 
   private readonly sessionsDir: string;
@@ -169,6 +174,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     this.registry = new BlueprintRegistry(this.store, config.blueprintsDir, config.writableBlueprintsDir);
     this.worktrees = new WorktreeManager(config.stateDir);
     this.memory = new MemoryStore(config.stateDir);
+    this.memoryGit = new MemoryGitSync(this.memory.rootDir, config.memorySync);
     this.billing = new BillingService(this.store, config.stateDir, { importPiSuiteUsage: config.importPiSuiteUsage ?? false });
     this.maxGlobalAgents = config.maxGlobalAgents ?? 16;
     this.timerPollIntervalMs = config.timerPollIntervalMs ?? 2000;
@@ -1442,6 +1448,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     options: ProgressObservationOptions = {}
   ): Promise<ReportResult> {
     const key = eventKey("report", agentId, idempotencyKey);
+    let completedDream = false;
     const result = this.store.atomic<ReportResult>(() => {
       const original = this.store.getInboxEventByDedupeKey(key)?.payload;
       if (original) return {
@@ -1464,6 +1471,13 @@ export class SuperAgentOrchestrator implements ToolHost {
       node.lastReport = { kind, summary, details, ...observation, at: node.updatedAt };
       if (kind === "ready" && node.lifecycle !== "always_on") node.status = "completed";
       else if (kind === "failed") node.status = "failed";
+      if (node.status === "completed" || node.status === "failed") {
+        const dreamKey = `memoryDreamer:${agentId}`;
+        if (this.store.getKv<boolean>(dreamKey)) {
+          completedDream = node.status === "completed";
+          this.store.setKv(dreamKey, false);
+        }
+      }
       this.store.saveAgent(node);
       if (node.status === "completed" || node.status === "failed") {
         this.store.releaseAgentScopeLeases(node.id, this.getScopeTurn(node.id)?.scopeFences);
@@ -1490,6 +1504,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       }
       return reportResult;
     });
+    if (completedDream) this.scheduleMemorySync();
     this.drainInbox();
     this.flushOutbox();
     return result;
@@ -1816,20 +1831,20 @@ export class SuperAgentOrchestrator implements ToolHost {
         return { ok: false, error: check.reason };
       }
     }
+    let key: string;
     if (section === "instructions") {
       this.memory.writeInstructions(content);
-      return { ok: true, key: "instructions.md" };
-    }
-    if (section === "user_notes") {
-      const saved = this.memory.writeUserNote(topic ?? "general", content);
-      return { ok: true, key: `user_notes/${saved}.md` };
-    }
-    if (section === "progress") {
+      key = "instructions.md";
+    } else if (section === "user_notes") {
+      key = `user_notes/${this.memory.writeUserNote(topic ?? "general", content)}.md`;
+    } else if (section === "progress") {
       this.memory.writeAgentProgress(agentId, content);
-      return { ok: true, key: `tasks/${agentId}.md` };
+      key = `tasks/${agentId}.md`;
+    } else {
+      key = `knowledge/${this.memory.writeKnowledge(topic ?? "general", content)}.md`;
     }
-    const savedTopic = this.memory.writeKnowledge(topic ?? "general", content);
-    return { ok: true, key: `knowledge/${savedTopic}.md` };
+    this.scheduleMemorySync();
+    return { ok: true, key };
   }
 
   deleteMemory(
@@ -1848,7 +1863,21 @@ export class SuperAgentOrchestrator implements ToolHost {
       section === "user_notes"
         ? this.memory.deleteUserNote(topic)
         : this.memory.deleteKnowledge(topic);
+    if (deleted) this.scheduleMemorySync();
     return { ok: true, deleted };
+  }
+
+  private scheduleMemorySync(): void {
+    if (this.config.memorySync?.autoPush === true) this.memoryGit.scheduleSync();
+  }
+
+  syncMemory(agentId: string, action: MemorySyncAction, message?: string): Promise<MemorySyncResult> {
+    if (agentId !== this.rootAgentId) {
+      return Promise.resolve({ ok: false, status: "error", branch: "", remoteUrl: "", detail: "Memory sync is root-only." });
+    }
+    if (action === "status") return this.memoryGit.status();
+    if (action === "pull") return this.memoryGit.pull();
+    return this.memoryGit.sync(message);
   }
 
   async triggerDream(
@@ -1890,6 +1919,7 @@ Your job:
       return { ok: false, error: spawnRes.error ?? "Failed to spawn Memory Dreamer." };
     }
 
+    this.store.setKv(`memoryDreamer:${spawnRes.agent.id}`, true);
     this.memory.appendDreamLog(
       focus ? `Triggered dreaming (focus: ${focus})` : "Triggered dreaming curation run",
       spawnRes.agent.id

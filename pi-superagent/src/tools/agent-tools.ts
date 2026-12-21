@@ -18,6 +18,7 @@ import type { TimerCheckKind } from "../core/admission.js";
 import { PROGRESS_CLASSES, type ProgressObservationOptions } from "../core/progress-fuse.js";
 import type { ResumeWait } from "../core/resume-conditions.js";
 import type { MemoryReadSection } from "../memory/memory.js";
+import type { MemorySyncAction, MemorySyncResult } from "../memory/git-sync.js";
 
 export type ReportResult = { ok: boolean; fingerprint?: string; repeatFuseTriggered?: boolean };
 
@@ -134,6 +135,7 @@ export interface ToolHost {
     section: "user_notes" | "knowledge",
     topic: string
   ): { ok: boolean; deleted?: boolean; error?: string };
+  syncMemory(agentId: string, action: MemorySyncAction, message?: string): Promise<MemorySyncResult>;
   triggerDream(requesterId: string, focus?: string): Promise<{ ok: boolean; dreamerAgentId?: string; error?: string }>;
   appendExperiment(
     agentId: string,
@@ -350,6 +352,19 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
         return jsonResult(host.deleteMemory(node.id, params.section, params.topic));
       }
     });
+
+    if (node.parentId === null) {
+      pi.registerTool({
+        name: "sa_memory_sync",
+        label: "Sync Memory Backup",
+        description: "Sync, pull, or inspect the configured memory backup. Root only. Never selects a new remote.",
+        parameters: Type.Object({
+          action: Type.Optional(Type.Union([Type.Literal("sync"), Type.Literal("pull"), Type.Literal("status")])),
+          message: Type.Optional(Type.String({ description: "Optional commit message for sync." }))
+        }),
+        execute: async (_id, params) => jsonResult(await host.syncMemory(node.id, params.action ?? "sync", params.message))
+      });
+    }
 
     if (caps.canSpawnSub || caps.canUpdatePolicy) {
       pi.registerTool({

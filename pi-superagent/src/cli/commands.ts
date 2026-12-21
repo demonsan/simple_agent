@@ -239,6 +239,7 @@ export function helpText(): string {
     "  /policy [new instructions]      View or broadcast a global policy update to all active agents",
     "  /sim [docker_image]             View or set default CPU simulation Docker image",
     "  /memory [section]               Inspect 5-layer memory (instructions|notes|knowledge|tasks|past)",
+    "  /memory-sync [pull|status]      Sync configured memory backup (alias: /memsync)",
     "  /dream [focus]                  Trigger background Dreaming memory curation & synthesis",
     "  /ledger [limit]                 View recent kernel simulation/optimization experiments",
     "  /billing [today|daily|month|agents|sync]  View daily/monthly token cost & agent efficiency (aliases: /cost, /usage)",
@@ -459,6 +460,13 @@ export function buildSlashCommands(
           .filter((s) => s.startsWith(prefix.toLowerCase()))
           .map((s) => ({ value: s, label: s }))
     },
+    ...["memory-sync", "memsync"].map((name) => ({
+      name,
+      description: "Sync configured memory backup",
+      argumentHint: "[pull|status]",
+      getArgumentCompletions: (prefix: string) => ["pull", "status"].filter((value) => value.startsWith(prefix))
+        .map((value) => ({ value, label: value }))
+    })),
     { name: "dream", description: "Trigger background Dreaming memory curation", argumentHint: "[focus]" },
     { name: "ledger", description: "View recent experiment ledger entries", argumentHint: "[limit]" },
     ...(["billing", "cost", "usage"] as const).map((name) => ({
@@ -702,6 +710,15 @@ export async function executeSlashCommand(
     }
     orchestrator.setDefaultSimImage(image);
     return { output: `Default CPU sim Docker image set to: ${image}` };
+  }
+  const memorySync = /^\/(?:memory-sync|memsync)(?:\s+(.*))?$/.exec(line);
+  if (memorySync) {
+    const action = memorySync[1]?.trim() || "sync";
+    if (action !== "sync" && action !== "pull" && action !== "status") {
+      return { output: "Usage: /memory-sync [pull|status]" };
+    }
+    const res = await orchestrator.syncMemory(orchestrator.rootAgentId, action);
+    return { output: `Memory sync: ${res.status}${res.commit ? ` (${res.commit})` : ""}. ${res.detail ?? ""}`.trim() };
   }
   if (line === "/memory" || line.startsWith("/memory ")) {
     const sub = line.slice(7).trim() || "all";

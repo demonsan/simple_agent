@@ -91,7 +91,7 @@ export function canWriteMemorySection(node: AgentNode, section: MemorySection): 
  * + dream_log.jsonl           — audit trail of background Dreaming curation runs
  */
 export class MemoryStore {
-  private readonly rootDir: string;
+  readonly rootDir: string;
   private readonly userNotesDir: string;
   private readonly knowledgeDir: string;
   private readonly tasksDir: string;

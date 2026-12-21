@@ -5,6 +5,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { OutboxMessage } from "../core/model.js";
 import { SuperAgentOrchestrator } from "../core/orchestrator.js";
+import { readMemorySyncConfig } from "../memory/git-sync.js";
 import { PiSessionAdapterFactory } from "../runtime/pi-adapter.js";
 import type { AgentTraceEvent, SessionAdapterFactory } from "../runtime/session-adapter.js";
 import { executeSlashCommand, type CommandContext } from "./commands.js";
@@ -205,8 +206,13 @@ export async function runCli(
 
   let tui: SuperAgentTuiController | undefined;
   let plain: ReturnType<typeof createPlainCli> | undefined;
+  const memorySync = await readMemorySyncConfig(lease.stateDir).catch((error: unknown) => {
+    console.error(`Memory sync disabled: ${errorMessage(error)}`);
+    return undefined;
+  });
   const orchestrator = new SuperAgentOrchestrator({
     stateDir: lease.stateDir,
+    memorySync,
     dbPath: lease.dbPath,
     blueprintsDir: opts.blueprintsDir,
     writableBlueprintsDir: path.join(lease.stateDir, "blueprint-overrides"),
