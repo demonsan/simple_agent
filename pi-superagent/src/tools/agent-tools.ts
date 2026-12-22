@@ -524,7 +524,7 @@ export function createAgentToolsExtension(node: AgentNode, host: ToolHost): Exte
         name: "sa_steer_agent",
         label: "Steer / Message Agent",
         description:
-          "Inject a steering message (interrupts after current tool call) or follow-up message into an active agent.",
+          "Inject a steering message (interrupts after current tool call) or follow-up message into an active agent. Revives failed agents and rejects stopped agents.",
         parameters: Type.Object({
           targetAgentId: Type.String(),
           message: Type.String(),

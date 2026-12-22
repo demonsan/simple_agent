@@ -230,6 +230,10 @@ export class SuperAgentOrchestrator implements ToolHost {
         updatedAt: now
       };
       this.store.saveAgent(root);
+    } else if (!isAgentActive(root.status)) {
+      root.status = "idle";
+      root.updatedAt = nowIso();
+      this.store.saveAgent(root);
     }
 
     // 3. Auto-prune expired agents so restarts/reloads stay clean:
@@ -469,6 +473,8 @@ export class SuperAgentOrchestrator implements ToolHost {
         this.reviveAgentForHuman(target);
         if (isAgentActive(target.status)) return this.enqueueHumanMessage(target.id, direct[2].trim(), key);
       }
+      const root = this.store.getAgent(this.rootAgentId);
+      if (root && !isAgentActive(root.status)) this.reviveAgentForHuman(root);
       return this.enqueueHumanMessage(this.rootAgentId, text, key);
     });
     this.drainInbox();
@@ -511,14 +517,18 @@ export class SuperAgentOrchestrator implements ToolHost {
     return result;
   }
 
-  /** Re-activate a completed/failed (non-root) agent when a human explicitly chats with it. */
+  /** Re-activate a completed/failed agent when a human chats with it. */
   private reviveAgentForHuman(node: AgentNode): boolean {
-    if (node.id === this.rootAgentId) return false;
     if (node.status !== "completed" && node.status !== "failed") return false;
+    this.resetAgentToIdle(node);
+    return true;
+  }
+
+  private resetAgentToIdle(node: AgentNode): void {
+    if (node.status === "completed" || node.status === "failed") this.disposeAdapter(node.id);
     node.status = "idle";
     node.updatedAt = nowIso();
     this.store.saveAgent(node);
-    return true;
   }
 
   /** All descendants (children, grandchildren, ...) of an agent, in BFS order. */
@@ -923,6 +933,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       clearTimeout(timer);
     }
 
+    const nonTransientFailure = failure && !isTransientSessionError(failure.reason) ? failure : undefined;
     try {
       const settledSuccessfully = this.store.atomic(() => {
         let settled = false;
@@ -940,13 +951,13 @@ export class SuperAgentOrchestrator implements ToolHost {
         if (!settled) return;
         const latest = this.store.getAgent(node.id);
         if (!latest) return;
-        if (latest.status === "running") {
-          latest.status = failure
-            ? isTransientSessionError(failure.reason) ? "idle" : "failed"
-            : latest.lifecycle === "ephemeral" ? "completed" : "idle";
-          if (latest.status === "failed" && failure) {
-            latest.lastReport = { kind: "failed", summary: String(failure.reason), at: nowIso() };
+        if (nonTransientFailure) {
+          latest.lastReport = { kind: "failed", summary: String(nonTransientFailure.reason), at: nowIso() };
+          if (latest.status === "running") {
+            latest.status = latest.id === this.rootAgentId || latest.lifecycle === "always_on" ? "idle" : "failed";
           }
+        } else if (latest.status === "running") {
+          latest.status = !failure && latest.lifecycle === "ephemeral" ? "completed" : "idle";
         }
         if (adapter.sessionFile) latest.sessionFile = adapter.sessionFile;
         latest.updatedAt = nowIso();
@@ -957,6 +968,9 @@ export class SuperAgentOrchestrator implements ToolHost {
       if (settledSuccessfully && turn.contextDigests) this.adapterContextDigests.set(adapter, turn.contextDigests);
       this.flushOutbox();
     } finally {
+      if (nonTransientFailure && this.adapters.get(node.id) === adapter) {
+        this.disposeAdapter(node.id);
+      }
       this.runningTurns.delete(node.id);
       this.drainInbox();
       this.config.onAgentTurnComplete?.(node.id);
@@ -971,13 +985,17 @@ export class SuperAgentOrchestrator implements ToolHost {
           .then(() => true, () => false),
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ABORT_GRACE_MS); })
       ]);
-      if (!drained && this.adapters.get(agentId) === adapter) {
-        this.adapters.delete(agentId);
-        try { adapter.dispose(); } catch (err) { this.reportBackgroundError(`Agent ${agentId} adapter disposal failed`, err); }
-      }
+      if (!drained && this.adapters.get(agentId) === adapter) this.disposeAdapter(agentId);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private disposeAdapter(agentId: string): void {
+    const adapter = this.adapters.get(agentId);
+    if (!adapter) return;
+    this.adapters.delete(agentId);
+    try { adapter.dispose(); } catch (err) { this.reportBackgroundError(`Agent ${agentId} adapter disposal failed`, err); }
   }
 
   private handleInboxError(ev: ClaimedInboxEvent, error: unknown): void {
@@ -1313,20 +1331,24 @@ export class SuperAgentOrchestrator implements ToolHost {
     idempotencyKey = makeId("steer")
   ): Promise<{ ok: boolean; error?: string }> {
     const dedupeKey = eventKey("steer", fromAgentId, idempotencyKey);
-    if (this.store.getInboxEventByDedupeKey(dedupeKey)) return { ok: true };
-    const target = this.store.getAgent(targetAgentId);
-    if (!target) return { ok: false, error: `Agent ${targetAgentId} not found.` };
-    if (!isAgentActive(target.status)) {
-      return { ok: false, error: `Agent ${targetAgentId} is not active (status=${target.status}).` };
-    }
-    const human = fromAgentId === "human";
-    this.enqueueEvent({
-      source: human ? "human" : "agent", targetAgentId: target.id, threadId: target.id,
-      kind: "steer", priority: human ? "human" : "normal", dedupeKey,
-      payload: { text: `[Message from ${fromAgentId}]\n${message}`, mode, fromParent: !human }
+    const result = this.store.atomic(() => {
+      if (this.store.getInboxEventByDedupeKey(dedupeKey)) return { ok: true };
+      const target = this.store.getAgent(targetAgentId);
+      if (!target) return { ok: false, error: `Agent ${targetAgentId} not found.` };
+      if (target.status === "failed") this.resetAgentToIdle(target);
+      if (!isAgentActive(target.status)) {
+        return { ok: false, error: `Agent ${targetAgentId} is not active (status=${target.status}).` };
+      }
+      const human = fromAgentId === "human";
+      this.enqueueEvent({
+        source: human ? "human" : "agent", targetAgentId: target.id, threadId: target.id,
+        kind: "steer", priority: human ? "human" : "normal", dedupeKey,
+        payload: { text: `[Message from ${fromAgentId}]\n${message}`, mode, fromParent: !human }
+      });
+      return { ok: true };
     });
-    this.drainInbox();
-    return { ok: true };
+    if (result.ok) this.drainInbox();
+    return result;
   }
 
   async stopAgent(
@@ -1402,9 +1424,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       if (this.store.getInboxEventByDedupeKey(dedupeKey)) return { ok: true };
       const target = this.store.getAgent(targetAgentId);
       if (!target) return { ok: false, error: `Agent ${targetAgentId} not found.` };
-      target.status = "idle";
-      target.updatedAt = nowIso();
-      this.store.saveAgent(target);
+      this.resetAgentToIdle(target);
       this.enqueueEvent({
         source: "system", targetAgentId, threadId: targetAgentId,
         kind: "steer", priority: "normal", dedupeKey,

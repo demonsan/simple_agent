@@ -201,7 +201,7 @@ export interface PolicyDocument {
 export interface GpuTarget {
   id: string;                           // e.g. "crusoe-v3-046"
   transport: 'ssh_spur' | 'ssh_direct';
-  sshHost: string;                      // e.g. "blyu@crsuse2-slog-006.crusoe.amd.com"
+  sshHost: string;                      // e.g. "user@gpu.example.com"
   knownHosts?: string;
   spurJobId?: string;                   // e.g. "375140"
   spurJobExpiresAt?: number;            // Crusoe hold job 到期时间戳，接近到期提前告警并暂停派发长作业
