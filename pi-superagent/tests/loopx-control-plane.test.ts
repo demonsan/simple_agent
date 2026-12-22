@@ -324,6 +324,14 @@ describe("progressive context", () => {
     expect(delta).not.toContain("Original checkpoint");
     expect(delta).toMatch(/## Knowledge Index[^\n]*\n\[removed\]/);
     expect(memory.computeContextDigests(options).instructions).toBe(original.instructions);
+    const sparse = memory.buildContextEnvelope({ ...options, omitUnchanged: true }, original);
+    expect(sparse.changed).toBe(true);
+    expect(sparse.prompt).toContain("New checkpoint");
+    expect(sparse.prompt).toMatch(/## Knowledge Index[^\n]*\n\[removed\]/);
+    expect(sparse.prompt).not.toContain("[unchanged digest:");
+    expect(memory.buildContextEnvelope({ ...options, omitUnchanged: true }, sparse.digests)).toEqual({
+      prompt: "", changed: false, digests: sparse.digests
+    });
   });
 
   it("shares the 8192 byte budget across oversized Unicode sections with recovery pointers", () => {
@@ -342,21 +350,58 @@ describe("progressive context", () => {
     expect(memory.buildContextPrompt(options, memory.computeContextDigests(options))).not.toContain("🧪");
   });
 
-  it("delivers changed durable memory to a reused adapter as a delta", async () => {
+  it("includes delivered outbox messages only in the initial system prompt", async () => {
     const { orch, create, prompt } = setup();
+    const recordDelivery = (id: string, body: string) => {
+      orch.store.enqueueOutbox({ id, agentId: "root", level: "info", title: "Status", body,
+        status: "pending", createdAt: new Date().toISOString() });
+      orch.store.markOutboxDelivered(id);
+    };
     await orch.start();
     orch.memory.writeInstructions("An instruction to remember");
+    orch.memory.writeKnowledge("cache", "Existing topic");
+    orch.memory.writeAgentProgress("root", "Existing checkpoint");
+    recordDelivery("initial", "Already delivered before adapter creation");
+    const readDelivered = vi.spyOn(orch.store, "listRecentDeliveredOutbox");
+
     await orch.handleHumanInput("first turn");
     await vi.advanceTimersByTimeAsync(0);
-    expect(create.mock.calls[0][0].systemPrompt).toContain("An instruction to remember");
+    const systemPrompt = create.mock.calls[0][0].systemPrompt;
+    expect(systemPrompt.match(/## Recent Messages Sent to Human/g)).toHaveLength(1);
+    expect(systemPrompt).toContain("Already delivered before adapter creation");
     expect(prompt.mock.calls[0][0]).toBe("first turn");
-    orch.memory.writeAgentProgress("root", "New durable state");
+
+    recordDelivery("later", "Delivered between turns");
     await orch.handleHumanInput("second turn");
     await vi.advanceTimersByTimeAsync(0);
     expect(create).toHaveBeenCalledTimes(1);
-    expect(prompt.mock.calls[1][0]).toContain("New durable state");
-    expect(prompt.mock.calls[1][0]).toMatch(/\[unchanged digest:[0-9a-f]{8}\]/);
-    expect(prompt.mock.calls[1][0]).not.toContain("An instruction to remember");
+    expect(readDelivered).toHaveBeenCalledTimes(1);
+    expect(prompt.mock.calls[1][0]).toBe("second turn");
+    expect(orch.readMemory("root", "past_messages")).toContain("Delivered between turns");
+  });
+
+  it("appends only the changed knowledge index to a reused adapter", async () => {
+    const { orch, create, prompt } = setup();
+    await orch.start();
+    orch.memory.writeInstructions("An instruction to remember");
+    orch.memory.writeKnowledge("cache", "Existing topic");
+    orch.memory.writeAgentProgress("root", "Existing checkpoint");
+    await orch.handleHumanInput("first turn");
+    await vi.advanceTimersByTimeAsync(0);
+
+    orch.memory.writeKnowledge("delta", "New topic");
+    await orch.handleHumanInput("second turn");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(prompt.mock.calls[1][0]).toBe([
+      "second turn", "", "[Memory context update]",
+      "## Knowledge Index (pull details with sa_memory_read section='knowledge')",
+      "- cache: Existing topic", "- delta: New topic"
+    ].join("\n"));
+
+    await orch.handleHumanInput("third turn");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt.mock.calls[2][0]).toBe("third turn");
   });
 });
 

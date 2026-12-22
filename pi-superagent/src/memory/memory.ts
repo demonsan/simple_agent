@@ -229,14 +229,14 @@ export class MemoryStore {
     return this.buildContextEnvelope(options, previousDigests).prompt;
   }
 
-  buildContextEnvelope(options: ContextOptions, previousDigests?: Record<string, string>): { prompt: string; digests: Record<string, string>; changed: boolean } {
+  buildContextEnvelope(options: ContextOptions & { omitUnchanged?: boolean }, previousDigests?: Record<string, string>): { prompt: string; digests: Record<string, string>; changed: boolean } {
     const sections = this.contextSections(options);
     const digests = this.digestSections(sections);
     let changed = false;
     const parts = sections.flatMap(({ key, heading, body }) => {
       const digest = digests[key];
       const prior = previousDigests?.[key];
-      if (!digest && !prior) return [];
+      if (digest === prior && (!digest || options.omitUnchanged)) return [];
       if (digest !== prior) changed = true;
       const fixed = `## ${heading}\n`;
       if (!digest || digest === prior) {

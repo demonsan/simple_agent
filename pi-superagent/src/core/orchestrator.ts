@@ -682,7 +682,8 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (existing) return existing;
 
     const policy = this.store.getLatestPolicy();
-    const { prompt: memoryContext, digests } = this.memory.buildContextEnvelope(this.memoryContextOptions(node));
+    const { prompt: memoryContext, digests: { past_messages: _pastMessages, ...digests } } =
+      this.memory.buildContextEnvelope(this.memoryContextOptions(node, { includePastMessages: true }));
 
     const envBanner = [
       `## Runtime Identity`,
@@ -806,9 +807,9 @@ export class SuperAgentOrchestrator implements ToolHost {
     return adapter;
   }
 
-  private memoryContextOptions(node: AgentNode) {
+  private memoryContextOptions(node: AgentNode, { includePastMessages = false }: { includePastMessages?: boolean }) {
     const isOrchestrator = node.parentId === null || node.capabilities.canSpawnSub || node.capabilities.canRoute;
-    return { agentId: node.id, isOrchestrator, pastMessages: isOrchestrator ? this.store.listRecentDeliveredOutbox(8) : [] };
+    return { agentId: node.id, isOrchestrator, pastMessages: isOrchestrator && includePastMessages ? this.store.listRecentDeliveredOutbox(8) : [] };
   }
 
   private async deliverToAgent(agentId: string, ev: ClaimedInboxEvent, mode: "steer" | "followUp", check?: SettledCheck): Promise<boolean> {
@@ -852,8 +853,11 @@ export class SuperAgentOrchestrator implements ToolHost {
     const timeoutMs = Number.isFinite(budget) ? Math.max(1, Math.min(Math.trunc(budget), 2_147_483_647)) : INBOX_LEASE_MS;
     const deadline = active?.deadline ?? now + timeoutMs;
     if (!this.renewTurnInboxLease(ev, deadline, now)) return true;
-    const context = active ? undefined : this.memory.buildContextEnvelope(this.memoryContextOptions(latest), this.adapterContextDigests.get(adapter));
-    const message = this.formatEventPrompt(ev) + (context?.changed ? `\n\n[Memory context update]\n${context.prompt}` : "");
+    const context = active ? undefined : this.memory.buildContextEnvelope(
+      { ...this.memoryContextOptions(latest, { includePastMessages: false }), omitUnchanged: true },
+      this.adapterContextDigests.get(adapter)
+    );
+    const message = this.formatEventPrompt(ev) + (context?.changed && context.prompt ? `\n\n[Memory context update]\n${context.prompt}` : "");
     this.recordTraceEvent({
       kind: "prompt", agentId, text: message,
       source: ev.payload.fromParent === true ? "parent" : ev.source, timestamp: nowIso()
@@ -1807,7 +1811,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (section === "past_messages") {
       const node = this.store.getAgent(agentId);
       if (!node) return "";
-      return this.memoryContextOptions(node).pastMessages.map((m) => `- [${m.createdAt}] (${m.level}) ${m.title}: ${m.body}`).join("\n");
+      return this.memoryContextOptions(node, { includePastMessages: true }).pastMessages.map((m) => `- [${m.createdAt}] (${m.level}) ${m.title}: ${m.body}`).join("\n");
     }
     if (section === "instructions") return this.memory.readInstructions();
     if (section === "progress") return this.memory.readAgentProgress(agentId);
