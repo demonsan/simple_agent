@@ -69,6 +69,21 @@ async function spawnChild(orch: SuperAgentOrchestrator, lifecycle: AgentNode["li
 }
 
 describe("failed agent recovery", () => {
+  it("requeues a malformed SSE response and keeps the child idle", async () => {
+    const { orch, adapters } = createHarness();
+    await orch.start();
+    const id = await spawnChild(orch);
+    const message = "Error reading response: malformed server-sent event JSON.";
+    adapters.get(id)![0].prompt.mockRejectedValueOnce(new Error(message));
+
+    const result = await orch.sendHumanMessage(id, "Continue the child task");
+    await orch.waitForIdle();
+    expect(orch.store.getInboxEvent(result.eventId!)).toMatchObject({
+      status: "pending", attempts: 1, error: message
+    });
+    expect(orch.store.getAgent(id)?.status).toBe("idle");
+  });
+
   it("keeps root responsive after a fatal turn, preserves the error, and replaces the wedged adapter", async () => {
     const { orch, adapters } = createHarness();
     await orch.start();

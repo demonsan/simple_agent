@@ -17,6 +17,7 @@ export function isTransientSessionError(error: unknown): boolean {
     return true;
   }
   const message = error instanceof Error ? error.message : String(error);
+  if (/\b(?:malformed server-sent event|server-sent event JSON|error reading response|unexpected end of JSON)\b/i.test(message)) return true;
   return /\b(?:timed?\s*out|timeout|bad gateway|gateway error|service unavailable|rate limit(?:ed| exceeded)?|overloaded|ECONNRESET|ETIMEDOUT|HTTP\s+(?:408|429|500|502|503|504|529))\b/i.test(message);
 }
 
