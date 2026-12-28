@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   createAgentSession,
   createCodemodeExtension,
@@ -21,15 +22,17 @@ import type {
   SessionAdapterFactory,
   SessionRunResult
 } from "./session-adapter.js";
-import type { RawUsage } from "../billing/billing.js";
 import {
   extractAssistantError,
   extractMessageText,
   extractThinkingText,
   extractToolResultDetails,
   extractToolResultPreview,
-  formatToolArgsSummary
+  formatToolArgsSummary,
+  isEmptyContentFilterError
 } from "./trace.js";
+
+type AssistantMessage = Extract<AgentSession["messages"][number], { role: "assistant" }>;
 
 const BUILTIN_CODING_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
 
@@ -99,7 +102,8 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
     return this.session.sessionFile;
   }
   private prompting = false;
-  private lastAssistant?: { stopReason?: string; errorMessage?: string };
+  private lastAssistant?: { message: AssistantMessage; retryable: boolean };
+  private cancellation = new AbortController();
   private readonly toolStartTimes = new Map<string, number>();
   private readonly toolArgs = new Map<string, unknown>();
   private unsubscribe?: () => void;
@@ -107,7 +111,7 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
   constructor(
     agentId: string,
     private readonly session: AgentSession,
-    callbacks?: {
+    private readonly callbacks?: {
       onTextDelta?: (agentId: string, delta: string) => void;
       onThinkingDelta?: (agentId: string, delta: string) => void;
       onThinkingEnd?: (agentId: string, text: string) => void;
@@ -115,29 +119,28 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
       onAssistantError?: (agentId: string, errorMessage: string) => void;
       onToolActivity?: (event: AgentToolActivityEvent) => void;
       onUsage?: (event: AgentUsageEvent) => void;
-    }
+    },
+    private readonly filterRetryDelaysMs: readonly [number, number] = [1500, 3000]
   ) {
     this.agentId = agentId;
+    let streamedOutput = false;
     this.unsubscribe = session.subscribe((event) => {
-      if (event.type === "message_update") {
-        if (event.assistantMessageEvent.type === "text_delta") {
-          callbacks?.onTextDelta?.(agentId, event.assistantMessageEvent.delta);
-        } else if (event.assistantMessageEvent.type === "thinking_delta") {
-          callbacks?.onThinkingDelta?.(agentId, event.assistantMessageEvent.delta);
+      if (event.type === "message_start" && event.message.role === "assistant") {
+        streamedOutput = false;
+      } else if (event.type === "message_update") {
+        const update = event.assistantMessageEvent;
+        if ("delta" in update && update.delta) streamedOutput = true;
+        if (update.type === "text_delta") {
+          callbacks?.onTextDelta?.(agentId, update.delta);
+        } else if (update.type === "thinking_delta") {
+          callbacks?.onThinkingDelta?.(agentId, update.delta);
         }
       } else if (event.type === "message_end") {
-        const msg = event.message as {
-          role?: string;
-          content?: unknown;
-          stopReason?: string;
-          errorMessage?: string;
-          provider?: string;
-          model?: string;
-          usage?: RawUsage;
-          timestamp?: number;
-        } | undefined;
+        const msg = event.message;
         if (msg?.role === "assistant") {
-          this.lastAssistant = msg;
+          const retryable = !streamedOutput && isEmptyContentFilterError(msg);
+          streamedOutput = false;
+          this.lastAssistant = { message: msg, retryable };
           const thinking = extractThinkingText(msg.content);
           if (thinking) {
             callbacks?.onThinkingEnd?.(agentId, thinking);
@@ -147,7 +150,7 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
             callbacks?.onAssistantMessageEnd?.(agentId, text);
           }
           const errMsg = extractAssistantError(msg);
-          if (errMsg) {
+          if (errMsg && !retryable) {
             callbacks?.onAssistantError?.(agentId, errMsg);
           }
           if (msg.usage && callbacks?.onUsage) {
@@ -252,40 +255,50 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
   }
 
   async prompt(text: string, signal?: AbortSignal): Promise<SessionRunResult> {
-    const previousAssistant = this.lastAssistant;
     this.prompting = true;
     try {
-      await this.runPrompt(text, signal);
-      this.throwAssistantError(previousAssistant);
-      return { assistantText: this.lastAssistant !== previousAssistant ? this.session.getLastAssistantText() ?? "" : "" };
+      return (await this.runPrompt(text, signal)) ?? { assistantText: "" };
     } finally {
       this.prompting = false;
     }
   }
 
   async steer(text: string, signal?: AbortSignal): Promise<void | SessionRunResult> {
-    return this.deliverWhileRunning(text, signal, "steer");
+    return this.runPrompt(text, signal, "steer");
   }
 
   async followUp(text: string, signal?: AbortSignal): Promise<void | SessionRunResult> {
-    return this.deliverWhileRunning(text, signal, "followUp");
+    return this.runPrompt(text, signal, "followUp");
   }
 
-  private async deliverWhileRunning(text: string, signal: AbortSignal | undefined, mode: "steer" | "followUp"): Promise<void | SessionRunResult> {
-    const previousAssistant = this.lastAssistant;
-    if (await this.runPrompt(text, signal, mode)) {
-      this.throwAssistantError(previousAssistant);
-      return { assistantText: this.lastAssistant !== previousAssistant ? this.session.getLastAssistantText() ?? "" : "" };
+  private async retryFilteredTurn(signal: AbortSignal): Promise<void> {
+    for (const delayMs of this.filterRetryDelaysMs) {
+      const failed = this.lastAssistant;
+      if (!failed?.retryable) break;
+      const manager = this.session.sessionManager;
+      const leaf = manager?.getLeafEntry?.();
+      // Only rewind our own failed leaf. Never drop intervening tool work or another input.
+      if (leaf?.type !== "message" || leaf.message !== failed.message || !leaf.parentId) break;
+      await delay(delayMs, undefined, { signal });
+      signal.throwIfAborted();
+      if (this.lastAssistant !== failed || manager.getLeafId() !== leaf.id || this.session.isStreaming) break;
+
+      // Rebuild both persisted and live context, then continue from the existing user
+      // or tool result. Calling session.prompt(text) again would duplicate the input.
+      manager.branch(leaf.parentId);
+      this.session.refreshContext();
+      await this.session.agent.continue();
+      signal.throwIfAborted();
+      if (this.lastAssistant === failed) break;
     }
   }
 
-  private throwAssistantError(previousAssistant: typeof this.lastAssistant): void {
-    const error = this.lastAssistant !== previousAssistant ? extractAssistantError(this.lastAssistant) : undefined;
-    if (error) throw new Error(error);
-  }
-
-  private async runPrompt(text: string, signal?: AbortSignal, streamingBehavior?: "steer" | "followUp"): Promise<boolean> {
-    signal?.throwIfAborted();
+  private async runPrompt(
+    text: string, inputSignal?: AbortSignal, streamingBehavior?: "steer" | "followUp"
+  ): Promise<SessionRunResult | undefined> {
+    const previousAssistant = this.lastAssistant;
+    const signal = inputSignal ? AbortSignal.any([inputSignal, this.cancellation.signal]) : this.cancellation.signal;
+    signal.throwIfAborted();
     let started = false;
     // If the active turn finishes during Pi's input hooks, Pi can start the input
     // as its own prompt. In that case keep waiting for the result, not just queueing.
@@ -295,16 +308,28 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
         started = result === "started";
         // An input/auth hook can outlive cancellation. Abort a late run after Pi
         // creates its controller, or clear input that was queued after the abort.
-        if ((started || result === "queued") && signal?.aborted) {
+        if ((started || result === "queued") && signal.aborted) {
           queueMicrotask(() => { void this.abort({ discardQueued: true }).catch(() => undefined); });
         }
       }
     });
-    signal?.throwIfAborted();
-    return started;
+    signal.throwIfAborted();
+    // A queued steer/follow-up is owned by the outer run, not a second retry loop.
+    if (streamingBehavior && !started) return;
+    if (!this.lastAssistant || this.lastAssistant === previousAssistant) return { assistantText: "" };
+    if (this.lastAssistant.retryable) await this.retryFilteredTurn(signal);
+    const last = this.lastAssistant;
+    const error = extractAssistantError(last.message);
+    if (error) {
+      if (last.retryable) this.callbacks?.onAssistantError?.(this.agentId, error);
+      throw new Error(error);
+    }
+    return { assistantText: this.session.getLastAssistantText() ?? "" };
   }
 
   async abort(options?: { discardQueued?: boolean }): Promise<void> {
+    this.cancellation.abort();
+    this.cancellation = new AbortController();
     if (options?.discardQueued) this.session.clearQueue();
     try {
       await this.session.abort();
@@ -314,6 +339,7 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
   }
 
   dispose(): void {
+    this.cancellation.abort();
     this.unsubscribe?.();
     this.session.dispose();
   }

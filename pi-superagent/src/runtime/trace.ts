@@ -337,6 +337,23 @@ export function extractThinkingText(content: unknown): string {
   return parts.join("\n\n");
 }
 
+/** Only retry a filtered request that produced no text, reasoning, tools or other payload. */
+export function isEmptyContentFilterError(message: unknown): boolean {
+  const msg = asRecord(message);
+  if (msg?.stopReason !== "error") return false;
+  const filtered = msg.rawStopReason === "content_filter" ||
+    (typeof msg.errorMessage === "string" && /content_filter/i.test(msg.errorMessage));
+  if (!filtered) return false;
+  const usage = asRecord(msg.usage);
+  if (usage?.output || usage?.reasoning) return false;
+  const content = msg.content;
+  if (content == null || content === "") return true;
+  return Array.isArray(content) && content.every((block) => {
+    const b = asRecord(block);
+    return b?.type === "text" && b.text === "" && !b.textSignature;
+  });
+}
+
 /**
  * Extracts an error message if an assistant message ended with stopReason === "error".
  */
@@ -347,6 +364,7 @@ export function extractAssistantError(message: unknown): string | undefined {
     if (typeof msg.errorMessage === "string" && msg.errorMessage.trim()) {
       return msg.errorMessage.trim();
     }
+    if (msg.rawStopReason === "content_filter") return "Provider finish_reason: content_filter";
     return "Assistant turn ended with an error.";
   }
   return undefined;
@@ -370,6 +388,7 @@ export function replayTraceFromSessionFile(
   }
 
   const events: AgentTraceEvent[] = [];
+  let filteredParent: string | undefined;
   const lines = raw.split(/\r?\n/);
 
   for (const line of lines) {
@@ -388,6 +407,13 @@ export function replayTraceFromSessionFile(
     if (!msg) continue;
 
     const role = msg.role;
+    // Pi keeps abandoned leaves in JSONL. A retry writes a sibling assistant
+    // response, so don't resurrect the previous empty failure on trace replay.
+    if (role === "assistant" && filteredParent && parsed.parentId === filteredParent && events.at(-1)?.kind === "error") {
+      events.pop();
+    }
+    filteredParent = role === "assistant" && typeof parsed.parentId === "string" && isEmptyContentFilterError(msg)
+      ? parsed.parentId : undefined;
     if (role === "user") {
       const text = extractMessageText(msg.content).trim();
       if (text) {
