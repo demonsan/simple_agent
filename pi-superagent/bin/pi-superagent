@@ -10,6 +10,11 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+if [ "${1:-}" = update ]; then
+  shift
+  exec "$APP_DIR/node_modules/.bin/tsx" "$APP_DIR/src/cli/update-runtime.ts" "$@"
+fi
+
 RELOAD_EXIT_CODE=75
 
 while true; do
