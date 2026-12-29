@@ -426,7 +426,7 @@ export class SuperAgentStore {
 
   /**
    * Permanently delete an agent row and its dangling runtime records:
-   * scope leases, pending/processing inbox events targeting it, its approvals,
+   * scope leases, pending/processing inbox events other than reports, its approvals,
    * and active timers targeting it. Returns true if the agent row existed.
    */
   deleteAgent(agentId: string): boolean {
@@ -437,9 +437,10 @@ export class SuperAgentStore {
       this.db.prepare("DELETE FROM progress_observations WHERE agent_id = ?").run(agentId);
       this.db.prepare("DELETE FROM resume_waits WHERE agent_id = ?").run(agentId);
       this.db
-        .prepare(
-          "DELETE FROM inbox WHERE status IN ('pending', 'processing') AND json_extract(data, '$.targetAgentId') = ?"
-        )
+        .prepare(`
+          DELETE FROM inbox WHERE status IN ('pending', 'processing')
+            AND json_extract(data, '$.targetAgentId') = ? AND json_extract(data, '$.kind') <> 'report'
+        `)
         .run(agentId);
       const timerRows = this.db
         .prepare("SELECT data FROM timers WHERE status = 'active' AND json_extract(data, '$.targetAgentId') = ?")
@@ -524,12 +525,14 @@ export class SuperAgentStore {
   }
 
   /** Claim the next eligible event, prioritizing human input. The attempt number fences late writers. */
-  claimNextInboxEvent(now = Date.now(), leaseMs = INBOX_LEASE_MS, busyAgentIds: string[] = []): ClaimedInboxEvent | undefined {
+  claimNextInboxEvent(now = Date.now(), leaseMs = INBOX_LEASE_MS, busyAgentIds: string[] = [], activeAgentIds: string[] = []): ClaimedInboxEvent | undefined {
     return this.atomic(() => {
       const row = this.db.prepare(`
         SELECT * FROM inbox
         WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
           AND coalesce(json_extract(data, '$.targetAgentId'), 'root') NOT IN (SELECT value FROM json_each(?))
+          AND (json_extract(data, '$.kind') <> 'report'
+            OR coalesce(json_extract(data, '$.targetAgentId'), 'root') NOT IN (SELECT value FROM json_each(?)))
           AND NOT EXISTS (
             SELECT 1 FROM agents
             WHERE agents.id = coalesce(json_extract(inbox.data, '$.targetAgentId'), 'root')
@@ -541,7 +544,7 @@ export class SuperAgentStore {
           )
         ORDER BY CASE priority WHEN 'human' THEN 0 ELSE 1 END, created_at, rowid
         LIMIT 1
-      `).get(now, JSON.stringify(busyAgentIds)) as InboxRow | undefined;
+      `).get(now, JSON.stringify(busyAgentIds), JSON.stringify(activeAgentIds)) as InboxRow | undefined;
       if (!row) return undefined;
       const ev: ClaimedInboxEvent = {
         ...readInboxRow(row), status: "processing", leaseUntil: now + leaseMs,
@@ -611,7 +614,8 @@ export class SuperAgentStore {
 
   private retryInboxRow(row: InboxRow, reason: string, now: number): "pending" | "failed" {
     const ev = readInboxRow(row);
-    if (ev.attempts >= ev.maxAttempts) {
+    // A report is durable until a recipient completes a turn, including after lease expiry.
+    if (ev.kind !== "report" && ev.attempts >= ev.maxAttempts) {
       ev.status = "failed";
       ev.error = `${reason}; retry budget exhausted after ${ev.attempts} attempts`;
       ev.processedAt = new Date(now).toISOString();

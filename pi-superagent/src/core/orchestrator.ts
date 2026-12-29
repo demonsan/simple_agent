@@ -62,6 +62,7 @@ interface SettledCheck { key: string; snapshot: string }
 
 interface RunningTurn {
   agentId: string;
+  reportOnly: boolean;
   scopeFences: ScopeLeaseFence[];
   releasedWriteLeases: PersistedScopeLease[];
   checks: Map<string, SettledCheck>;
@@ -590,10 +591,12 @@ export class SuperAgentOrchestrator implements ToolHost {
       try {
         while (this.started) {
           const now = Date.now();
+          // Pi acknowledges queueing before consumption. Give each report an exclusive turn
+          // so neither a queued follow-up nor an interrupt can stand in for delivery.
           const busy = [...this.runningTurns].filter(([id, turn]) =>
-            turn.controller.signal.aborted || turn.deadline <= now || this.adapters.get(id)?.canQueueInput?.() === false
+            turn.reportOnly || turn.controller.signal.aborted || turn.deadline <= now || this.adapters.get(id)?.canQueueInput?.() === false
           ).map(([id]) => id);
-          const ev = this.store.claimNextInboxEvent(now, INBOX_LEASE_MS, busy);
+          const ev = this.store.claimNextInboxEvent(now, INBOX_LEASE_MS, busy, [...this.runningTurns.keys()]);
           if (!ev) break;
           try {
             const retainedByTurn = await this.dispatchInboxEvent(ev);
@@ -615,6 +618,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     const node = this.store.getAgent(targetId);
     const status = shouldRun({ status: node?.status, event: ev });
     if (status === "STOPPED_SKIP") {
+      if (ev.kind === "report") return this.deliverToAgent(this.rootAgentId, ev, "followUp");
       // Preserve human redirection and explicit routing handbacks for retired targets.
       if (targetId !== this.rootAgentId && (ev.source === "human" && ev.kind !== "approval_response" || ev.kind === "handback")) {
         return this.deliverToAgent(this.rootAgentId, ev, "steer");
@@ -814,7 +818,15 @@ export class SuperAgentOrchestrator implements ToolHost {
 
   private async deliverToAgent(agentId: string, ev: ClaimedInboxEvent, mode: "steer" | "followUp", check?: SettledCheck): Promise<boolean> {
     const node = this.store.getAgent(agentId);
-    if (!node) return false;
+    if (!node) {
+      if (ev.kind === "report") throw new TransientSessionError("Report recipient is unavailable");
+      return false;
+    }
+    if (this.runningTurns.has(agentId) && ev.kind === "report") {
+      // A report redirected from a retired parent may target a busy root.
+      this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
+      return true;
+    }
     const setup = new AbortController();
     this.inboxSetupController = setup;
     const setupTimer = setTimeout(() => setup.abort(new TransientSessionError("Agent session setup timed out")),
@@ -823,7 +835,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     try {
       adapter = await raceWithAbort(this.ensureAdapter(node, setup.signal), setup.signal);
     } catch (error) {
-      if (shouldRun({ status: this.store.getAgent(agentId)?.status, event: ev }) === "STOPPED_SKIP") return false;
+      if (ev.kind !== "report" && shouldRun({ status: this.store.getAgent(agentId)?.status, event: ev }) === "STOPPED_SKIP") return false;
       throw error;
     } finally {
       clearTimeout(setupTimer);
@@ -832,7 +844,10 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (!this.started) throw new TransientSessionError("Inbox dispatch interrupted by shutdown");
     const latest = this.store.getAgent(agentId);
     const admission = shouldRun({ status: latest?.status, event: ev });
-    if (admission === "STOPPED_SKIP" || !latest) return false;
+    if (admission === "STOPPED_SKIP" || !latest) {
+      if (ev.kind === "report") throw new TransientSessionError("Report recipient is unavailable");
+      return false;
+    }
     if (admission === "BLOCKED_WAIT") {
       this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
       return true;
@@ -844,7 +859,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     const checkInFlight = check && active && [...active.checks.values()].some(
       (pending) => pending.key === check.key && pending.snapshot === check.snapshot
     );
-    if (active && (active.controller.signal.aborted || adapter.canQueueInput?.() === false || checkInFlight)) {
+    if (active && (active.reportOnly || ev.kind === "report" || active.controller.signal.aborted || adapter.canQueueInput?.() === false || checkInFlight)) {
       // Wait for the existing check to settle before deciding if this tick is quiet.
       this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
       return true;
@@ -889,7 +904,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     this.store.saveAgent(latest);
     const turn: RunningTurn = {
       controller: new AbortController(), deadline, timeout: new TurnTimeoutError(timeoutMs),
-      agentId, scopeFences: this.store.listActiveScopeLeases(undefined, now, agentId).map(({ id, leaseEpoch }) => ({ id, leaseEpoch })),
+      agentId, reportOnly: ev.kind === "report", scopeFences: this.store.listActiveScopeLeases(undefined, now, agentId).map(({ id, leaseEpoch }) => ({ id, leaseEpoch })),
       releasedWriteLeases: [],
       checks: new Map(check ? [[ev.id, check]] : []), contextDigests: context?.digests,
       events: new Map([[ev.id, ev]]), replies: new Map(), inputs: new Set(), work: new Set(), promise: Promise.resolve()
@@ -921,7 +936,8 @@ export class SuperAgentOrchestrator implements ToolHost {
     try {
       const work = Promise.resolve().then(() => {
         controller.signal.throwIfAborted();
-        return this.toolTurn.run(turn, () => adapter.prompt(text, controller.signal));
+        return this.toolTurn.run(turn, () => turn.reportOnly && adapter.promptReport
+          ? adapter.promptReport(text, controller.signal) : adapter.prompt(text, controller.signal));
       });
       this.trackTurnWork(turn, work);
       const reply = (await raceWithAbort(work, controller.signal)).assistantText.trim();
@@ -955,7 +971,7 @@ export class SuperAgentOrchestrator implements ToolHost {
         if (!settled) return;
         const latest = this.store.getAgent(node.id);
         if (!latest) return;
-        if (nonTransientFailure) {
+        if (nonTransientFailure && !turn.reportOnly) {
           latest.lastReport = { kind: "failed", summary: String(nonTransientFailure.reason), at: nowIso() };
           if (latest.status === "running") {
             latest.status = latest.id === this.rootAgentId || latest.lifecycle === "always_on" ? "idle" : "failed";
@@ -1009,7 +1025,7 @@ export class SuperAgentOrchestrator implements ToolHost {
 
   private persistInboxFailure(ev: ClaimedInboxEvent, error: unknown, node?: AgentNode): boolean {
     const message = error instanceof Error ? error.message : String(error);
-    const outcome = isTransientSessionError(error)
+    const outcome = ev.kind === "report" || isTransientSessionError(error)
       ? this.store.retryInboxEvent(ev.id, ev.attempts, message)
       : this.store.finishInboxEvent(ev.id, ev.attempts, "failed", message) ? "failed" : undefined;
     if (outcome === "failed") {

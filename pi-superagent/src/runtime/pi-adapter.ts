@@ -14,6 +14,7 @@ import {
   SettingsManager,
   type AgentSession
 } from "@earendil-works/pi-coding-agent";
+import { TransientSessionError } from "./turn-timeout.js";
 import type {
   AgentSessionAdapter,
   AgentToolActivityEvent,
@@ -263,6 +264,21 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
     }
   }
 
+  async promptReport(text: string, inputSignal?: AbortSignal): Promise<SessionRunResult> {
+    const signal = inputSignal ? AbortSignal.any([inputSignal, this.cancellation.signal]) : this.cancellation.signal;
+    signal.throwIfAborted();
+    if (!this.session.isIdle) throw new TransientSessionError("Pi session is busy before report delivery");
+    const previousAssistant = this.lastAssistant;
+    this.prompting = true;
+    try {
+      await this.session.sendCustomMessage({ customType: "superagent-child-report", content: text, display: true }, { triggerTurn: true });
+      signal.throwIfAborted();
+      return await this.finishPrompt(previousAssistant, signal, true);
+    } finally {
+      this.prompting = false;
+    }
+  }
+
   async steer(text: string, signal?: AbortSignal): Promise<void | SessionRunResult> {
     return this.runPrompt(text, signal, "steer");
   }
@@ -316,9 +332,19 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
     signal.throwIfAborted();
     // A queued steer/follow-up is owned by the outer run, not a second retry loop.
     if (streamingBehavior && !started) return;
-    if (!this.lastAssistant || this.lastAssistant === previousAssistant) return { assistantText: "" };
+    return this.finishPrompt(previousAssistant, signal);
+  }
+
+  private async finishPrompt(previousAssistant: typeof this.lastAssistant, signal: AbortSignal, report = false): Promise<SessionRunResult> {
+    if (!this.lastAssistant || this.lastAssistant === previousAssistant) {
+      if (report) throw new TransientSessionError("Pi report turn ended without a completed assistant response");
+      return { assistantText: "" };
+    }
     if (this.lastAssistant.retryable) await this.retryFilteredTurn(signal);
     const last = this.lastAssistant;
+    if (report && last.message.stopReason === "aborted") {
+      throw new TransientSessionError("Pi report turn ended without a completed assistant response");
+    }
     const error = extractAssistantError(last.message);
     if (error) {
       if (last.retryable) this.callbacks?.onAssistantError?.(this.agentId, error);

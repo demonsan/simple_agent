@@ -26,6 +26,8 @@ export interface AgentSessionAdapter {
   /** False while the adapter is still preparing a turn and cannot queue another input yet. */
   canQueueInput?(): boolean;
   prompt(text: string, signal?: AbortSignal): Promise<SessionRunResult>;
+  /** Start a fresh report turn without input hooks that can consume interactive prompts. */
+  promptReport?(text: string, signal?: AbortSignal): Promise<SessionRunResult>;
   steer(text: string, signal?: AbortSignal): Promise<void | SessionRunResult>;
   followUp(text: string, signal?: AbortSignal): Promise<void | SessionRunResult>;
   abort(options?: { discardQueued?: boolean }): Promise<void>;

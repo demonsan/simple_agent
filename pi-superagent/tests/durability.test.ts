@@ -196,6 +196,138 @@ describe("durable inbox leases", () => {
   });
 });
 
+describe("concurrent child report delivery", () => {
+  it("keeps concurrent reports in SQLite while root steers, then acknowledges each completed report turn", async () => {
+    const busy = deferred<void>();
+    const completions = Array.from({ length: 4 }, () => deferred<void>());
+    let listener!: (event: unknown) => void;
+    let streaming = false;
+    const complete = () => listener({ type: "message_end", message: {
+      role: "assistant", stopReason: "stop", content: [{ type: "text", text: "completed" }]
+    } });
+    const prompt = vi.fn(async (text: string, opts?: { streamingBehavior?: string }) => {
+      // Queue acceptance does not mean consumption. In particular, a late follow-up can be left behind.
+      if (opts?.streamingBehavior) return;
+      if (text === "busy root") {
+        streaming = true;
+        await busy.promise;
+        streaming = false;
+      }
+      complete();
+    });
+    const sendCustomMessage = vi.fn(async (_message: { customType: string; content: string }, _options: { triggerTurn: boolean }) => {
+      streaming = true;
+      await completions[sendCustomMessage.mock.calls.length - 1].promise;
+      streaming = false;
+      complete();
+    });
+    const orch = makeOrch({ factory: { create: async ({ node }) => node.id !== "root" ? mockAdapter(node.id)
+      : new PiAgentSessionAdapter(node.id, {
+        get isStreaming() { return streaming; }, get isIdle() { return !streaming; }, prompt, sendCustomMessage,
+        subscribe: (fn: typeof listener) => { listener = fn; return () => {}; },
+        getLastAssistantText: () => "completed", dispose() {}, abort: async () => {}, clearQueue() {}
+      } as unknown as AgentSession) } });
+    await start(orch);
+    const children = [];
+    for (let i = 0; i < completions.length; i++) {
+      const { agent } = await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" });
+      children.push(agent!.id);
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    const initial = await orch.handleHumanInput("busy root");
+    await vi.advanceTimersByTimeAsync(0);
+    const reports = children.map((id, i) => orch.report(id, i === 3 ? "blocked" : "milestone", "same summary", {}, "same-key"));
+    const [results, human] = await Promise.all([Promise.all(reports), orch.handleHumanInput("human steer")]);
+    const [a, b, c] = results;
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(new Set([a.fingerprint, b.fingerprint, c.fingerprint]).size).toBe(1);
+    await orch.report(children[0], "milestone", "duplicate must not enqueue", {}, "same-key");
+    await vi.advanceTimersByTimeAsync(0);
+    const rows = () => inbox(orch).filter((item) => item.kind === "report");
+    const whileBusy = rows();
+    const busyPrompts = prompt.mock.calls.map(([text, opts]) => [text, opts?.streamingBehavior]);
+    const reportCallsWhileBusy = sendCustomMessage.mock.calls.length;
+
+    busy.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    // The old drain marked the ignored follow-ups done when the unrelated root turn completed.
+    expect(rows().filter((item) => item.status === "done")).toEqual([]);
+    expect(whileBusy.map((item) => item.payload.fromAgentId)).toEqual(children);
+    expect(whileBusy.map((item) => [item.status, item.attempts])).toEqual(children.map(() => ["pending", 0]));
+    expect(busyPrompts).toEqual([["busy root", undefined], ["human steer", "steer"]]);
+    expect(reportCallsWhileBusy).toBe(0);
+    expect(orch.store.getInboxEvent(initial.eventId)?.status).toBe("done");
+    expect(orch.store.getInboxEvent(human.eventId)?.status).toBe("done");
+    const duringReport = await orch.handleHumanInput("human during report");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orch.store.getInboxEvent(duringReport.eventId)).toMatchObject({ status: "pending", attempts: 0 });
+    const orderedChildren = [children[3], ...children.slice(0, 3)];
+    for (const [i, child] of orderedChildren.entries()) {
+      expect(sendCustomMessage).toHaveBeenCalledTimes(i + 1);
+      expect(sendCustomMessage).toHaveBeenLastCalledWith({
+        customType: "superagent-child-report", content: expect.stringContaining(`[Child Report from ${child} |`), display: true
+      }, { triggerTurn: true });
+      expect(rows().find((item) => item.payload.fromAgentId === child)).toMatchObject({ status: "processing", attempts: 1 });
+      expect(rows().filter((item) => item.status === "done")).toHaveLength(i);
+      expect(rows().filter((item) => item.status === "pending")).toHaveLength(orderedChildren.length - i - 1);
+      completions[i].resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(rows().map((item) => [item.status, item.attempts])).toEqual(children.map(() => ["done", 1]));
+    expect(orch.store.getInboxEvent(duringReport.eventId)?.status).toBe("done");
+    expect(prompt.mock.calls.map(([text, opts]) => [text, opts?.streamingBehavior]).at(-1)).toEqual(["human during report", undefined]);
+  });
+
+  it("retries a report after a run without a new assistant response and after its nominal retry budget", async () => {
+    let listener!: (event: unknown) => void;
+    const sendCustomMessage = vi.fn(async () => {
+      if (sendCustomMessage.mock.calls.length === 1) return;
+      listener({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: "reply" } });
+    });
+    const orch = makeOrch({ factory: { create: async ({ node }) => new PiAgentSessionAdapter(node.id, {
+      isIdle: true, isStreaming: false, sendCustomMessage, getLastAssistantText: () => "reply",
+      subscribe: (fn: typeof listener) => { listener = fn; return () => {}; }, abort: async () => {}, clearQueue() {}, dispose() {}
+    } as unknown as AgentSession) } });
+    await start(orch);
+    orch.store.enqueueInbox(event("report-retry", { kind: "report", source: "agent", maxAttempts: 1,
+      payload: { fromAgentId: "child", kind: "ready", summary: "finished" } }));
+    await orch.pollTimers();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orch.store.getInboxEvent("report-retry")).toMatchObject({ status: "pending", attempts: 1 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(orch.store.getInboxEvent("report-retry")).toMatchObject({ status: "done", attempts: 2 });
+  });
+
+  it("reclaims a report after an expired lease without accepting the old attempt's acknowledgement", () => {
+    const store = openStore();
+    store.enqueueInbox(event("crashed-report", { kind: "report", source: "agent", maxAttempts: 1 }));
+    const crashed = store.claimNextInboxEvent(START, 10)!;
+    expect(store.requeueExpiredInboxLeases(START + 11)).toBe(1);
+    expect(store.getInboxEvent(crashed.id)).toMatchObject({ status: "pending", attempts: 1 });
+    const replay = store.claimNextInboxEvent(START + 2_011, 10)!;
+    expect(replay).toMatchObject({ id: crashed.id, attempts: 2 });
+    expect(store.finishInboxEvent(crashed.id, crashed.attempts, "done", undefined, START + 2_012)).toBe(false);
+    expect(store.finishInboxEvent(replay.id, replay.attempts, "done", undefined, START + 2_012)).toBe(true);
+  });
+
+  it("preserves a report when its parent is pruned and redirects it to root", async () => {
+    const prompt = vi.fn(async () => ({ assistantText: "received" }));
+    const orch = makeOrch({ factory: { create: async ({ node }) => mockAdapter(node.id, prompt) } });
+    await start(orch);
+    const { agent: parent } = await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" });
+    await vi.advanceTimersByTimeAsync(0);
+    prompt.mockClear();
+    orch.store.enqueueInbox(event("orphaned-report", { kind: "report", source: "agent", targetAgentId: parent!.id,
+      payload: { fromAgentId: "child", kind: "ready", summary: "finished" } }));
+    expect(orch.store.deleteAgent(parent!.id)).toBe(true);
+    expect(orch.store.getInboxEvent("orphaned-report")?.status).toBe("pending");
+    await orch.pollTimers();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt).toHaveBeenCalledWith(expect.stringContaining("[Child Report from child | ready]"), expect.any(AbortSignal));
+    expect(orch.store.getInboxEvent("orphaned-report")?.status).toBe("done");
+  });
+});
+
 describe("turn deadlines and durable retry", () => {
   it("aborts a Pi stream at budget.timeoutMs, retries it and the attached steer, and only publishes the successful reply", async () => {
     const messages: OutboxMessage[] = [];
