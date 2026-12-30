@@ -60,9 +60,15 @@ function eventKey(kind: string, ...identity: string[]): string {
 
 interface SettledCheck { key: string; snapshot: string }
 
+function reportSource(ev: InboxEvent): string | undefined {
+  return (ev.kind === "report" || ev.kind === "handback") && typeof ev.payload.fromAgentId === "string"
+    ? ev.payload.fromAgentId : undefined;
+}
+
 interface RunningTurn {
   agentId: string;
   reportOnly: boolean;
+  exclusive: boolean;
   scopeFences: ScopeLeaseFence[];
   releasedWriteLeases: PersistedScopeLease[];
   checks: Map<string, SettledCheck>;
@@ -591,18 +597,19 @@ export class SuperAgentOrchestrator implements ToolHost {
       try {
         while (this.started) {
           const now = Date.now();
-          // Pi acknowledges queueing before consumption. Give each report an exclusive turn
-          // so neither a queued follow-up nor an interrupt can stand in for delivery.
+          // Report batches need an exclusive turn. Pi acknowledges queueing before consumption.
           const busy = [...this.runningTurns].filter(([id, turn]) =>
-            turn.reportOnly || turn.controller.signal.aborted || turn.deadline <= now || this.adapters.get(id)?.canQueueInput?.() === false
+            turn.exclusive || turn.controller.signal.aborted || turn.deadline <= now || this.adapters.get(id)?.canQueueInput?.() === false
           ).map(([id]) => id);
-          const ev = this.store.claimNextInboxEvent(now, INBOX_LEASE_MS, busy, [...this.runningTurns.keys()]);
-          if (!ev) break;
+          const batch = this.store.claimInboxBatch(now, INBOX_LEASE_MS, busy, [...this.runningTurns.keys()]);
+          if (!batch) break;
           try {
-            const retainedByTurn = await this.dispatchInboxEvent(ev);
-            if (!retainedByTurn) this.store.finishInboxEvent(ev.id, ev.attempts, "done");
+            await this.dispatchInboxBatch(batch.recipientId, batch.events);
           } catch (err) {
-            this.handleInboxError(ev, err);
+            this.store.atomic(() => {
+              for (const ev of batch.events) this.persistInboxFailure(ev, err);
+            });
+            this.flushOutbox();
           }
         }
       } catch (err) {
@@ -613,27 +620,27 @@ export class SuperAgentOrchestrator implements ToolHost {
     });
   }
 
-  private async dispatchInboxEvent(ev: ClaimedInboxEvent): Promise<boolean> {
-    const targetId = ev.targetAgentId ?? this.rootAgentId;
-    const node = this.store.getAgent(targetId);
-    const status = shouldRun({ status: node?.status, event: ev });
-    if (status === "STOPPED_SKIP") {
-      if (ev.kind === "report") return this.deliverToAgent(this.rootAgentId, ev, "followUp");
-      // Preserve human redirection and explicit routing handbacks for retired targets.
-      if (targetId !== this.rootAgentId && (ev.source === "human" && ev.kind !== "approval_response" || ev.kind === "handback")) {
-        return this.deliverToAgent(this.rootAgentId, ev, "steer");
-      }
+  private admitInboxEvent(agentId: string, ev: ClaimedInboxEvent): boolean {
+    const target = this.store.getAgent(ev.targetAgentId ?? this.rootAgentId);
+    const redirected = !target || !isAgentActive(target.status);
+    const recipient = redirected && (ev.kind === "report" || ev.kind === "handback" ||
+      (ev.source === "human" && ev.kind !== "approval_response")) ? this.rootAgentId : ev.targetAgentId ?? this.rootAgentId;
+    if (recipient !== agentId) {
+      this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
       return false;
     }
-    if (status === "BLOCKED_WAIT") {
-      this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
-      return true;
-    }
+    const status = shouldRun({ status: this.store.getAgent(agentId)?.status, event: ev });
+    if (status === "NORMAL_RUN") return true;
+    if (status === "BLOCKED_WAIT") this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
+    else if (ev.kind === "report") throw new TransientSessionError("Report recipient is unavailable");
+    else this.store.finishInboxEvent(ev.id, ev.attempts, "done");
+    return false;
+  }
 
+  private evaluateInboxCheck(targetId: string, ev: ClaimedInboxEvent): SettledCheck | false | undefined {
     const info = ev.source === "timer" && ev.kind === "timer"
       ? ev.payload.admissionCheck as { kind: TimerCheckKind; timerId: string; artifacts: string[] } | undefined
       : undefined;
-    let check: SettledCheck | undefined;
     if (info) {
       const artifacts = info.artifacts.map((file) => [file, fileSignature(file)] as const);
       // An inaccessible artifact cannot be declared unchanged.
@@ -645,15 +652,36 @@ export class SuperAgentOrchestrator implements ToolHost {
           inboxCount: this.store.countInboxWork(targetId),
           artifacts
         });
-        const decision = shouldRun({ status: node?.status, event: ev, checkKind: info.kind, snapshot, lastSettledSnapshot: this.store.getKv<string>(key) });
+        const decision = shouldRun({ status: this.store.getAgent(targetId)?.status, event: ev, checkKind: info.kind, snapshot, lastSettledSnapshot: this.store.getKv<string>(key) });
         if (decision !== "NORMAL_RUN") return false;
-        check = { key, snapshot };
+        return { key, snapshot };
       }
     }
+  }
 
-    const mode = ev.payload.mode === "followUp" && ev.kind === "steer" ? "followUp"
-      : ev.priority === "human" || ev.kind === "steer" || ev.kind === "policy_change" ? "steer" : "followUp";
-    return this.deliverToAgent(targetId, ev, mode, check);
+  private formatInboxBatch(events: ClaimedInboxEvent[]): string {
+    const nextHigher = new Map<string, string>();
+    const latestProgress = new Map<string, string>();
+    const foldedInto = new Map<string, number>();
+    const hidden = new Set<string>();
+    for (const ev of [...events].reverse()) {
+      const source = reportSource(ev);
+      if (!source) continue;
+      const kind = ev.kind === "handback" ? "handback" : ev.payload.kind;
+      if (kind === "progress") {
+        const winner = nextHigher.get(source) ?? latestProgress.get(source);
+        if (winner) {
+          hidden.add(ev.id);
+          foldedInto.set(winner, (foldedInto.get(winner) ?? 0) + 1);
+        } else latestProgress.set(source, ev.id);
+      } else if (["milestone", "ready", "blocked", "failed", "handback", "approval_request"].includes(String(kind))) {
+        nextHigher.set(source, ev.id);
+      }
+    }
+    return events.filter((ev) => !hidden.has(ev.id)).map((ev) => {
+      const count = foldedInto.get(ev.id);
+      return this.formatEventPrompt(ev) + (count ? `\n(+${count} earlier progress folded)` : "");
+    }).join("\n\n");
   }
 
   private formatEventPrompt(ev: InboxEvent): string {
@@ -816,17 +844,20 @@ export class SuperAgentOrchestrator implements ToolHost {
     return { agentId: node.id, isOrchestrator, pastMessages: isOrchestrator && includePastMessages ? this.store.listRecentDeliveredOutbox(8) : [] };
   }
 
-  private async deliverToAgent(agentId: string, ev: ClaimedInboxEvent, mode: "steer" | "followUp", check?: SettledCheck): Promise<boolean> {
-    const node = this.store.getAgent(agentId);
-    if (!node) {
-      if (ev.kind === "report") throw new TransientSessionError("Report recipient is unavailable");
-      return false;
-    }
-    if (this.runningTurns.has(agentId) && ev.kind === "report") {
-      // A report redirected from a retired parent may target a busy root.
-      this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
+  private async dispatchInboxBatch(agentId: string, batch: ClaimedInboxEvent[]): Promise<void> {
+    const checks = new Map<string, SettledCheck>();
+    let events = batch.filter((ev) => {
+      if (!this.admitInboxEvent(agentId, ev) || this.expireRedundantWake(agentId, ev)) return false;
+      const check = this.evaluateInboxCheck(agentId, ev);
+      if (check === false) {
+        this.store.finishInboxEvent(ev.id, ev.attempts, "done");
+        return false;
+      }
+      if (check) checks.set(ev.id, check);
       return true;
-    }
+    });
+    if (!events.length) return;
+    const node = this.store.getAgent(agentId)!;
     const setup = new AbortController();
     this.inboxSetupController = setup;
     const setupTimer = setTimeout(() => setup.abort(new TransientSessionError("Agent session setup timed out")),
@@ -834,45 +865,47 @@ export class SuperAgentOrchestrator implements ToolHost {
     let adapter: AgentSessionAdapter;
     try {
       adapter = await raceWithAbort(this.ensureAdapter(node, setup.signal), setup.signal);
-    } catch (error) {
-      if (ev.kind !== "report" && shouldRun({ status: this.store.getAgent(agentId)?.status, event: ev }) === "STOPPED_SKIP") return false;
-      throw error;
     } finally {
       clearTimeout(setupTimer);
       this.inboxSetupController = undefined;
     }
     if (!this.started) throw new TransientSessionError("Inbox dispatch interrupted by shutdown");
     const latest = this.store.getAgent(agentId);
-    const admission = shouldRun({ status: latest?.status, event: ev });
-    if (admission === "STOPPED_SKIP" || !latest) {
-      if (ev.kind === "report") throw new TransientSessionError("Report recipient is unavailable");
-      return false;
-    }
-    if (admission === "BLOCKED_WAIT") {
-      this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
-      return true;
-    }
-
     const active = this.runningTurns.get(agentId);
     const now = Date.now();
     if (active && active.deadline <= now) active.controller.abort(active.timeout);
-    const checkInFlight = check && active && [...active.checks.values()].some(
-      (pending) => pending.key === check.key && pending.snapshot === check.snapshot
-    );
-    if (active && (active.reportOnly || ev.kind === "report" || active.controller.signal.aborted || adapter.canQueueInput?.() === false || checkInFlight)) {
-      // Wait for the existing check to settle before deciding if this tick is quiet.
-      this.store.deferUnstartedInboxEvent(ev.id, ev.attempts);
+    events = this.store.atomic(() => events.filter((ev) => {
+      const current = this.store.getInboxEvent(ev.id);
+      if (current?.status === "expired") return false;
+      if (current?.status !== "processing" || current.attempts !== ev.attempts || (current.leaseUntil ?? 0) < now) {
+        throw new TransientSessionError("Inbox batch lease is no longer owned");
+      }
+      if (!this.admitInboxEvent(agentId, ev) || this.expireRedundantWake(agentId, ev)) return false;
+      const check = checks.get(ev.id);
+      const checkInFlight = check && active && [...active.checks.values()].some(
+        (pending) => pending.key === check.key && pending.snapshot === check.snapshot
+      );
+      if (active && (active.exclusive || ev.kind === "report" || active.controller.signal.aborted || adapter.canQueueInput?.() === false || checkInFlight)) {
+        this.store.deferUnstartedInboxEvent(ev.id, ev.attempts, now);
+        return false;
+      }
       return true;
-    }
+    }));
+    if (!latest || !events.length) return;
+    const ev = events[0];
     const budget = latest.budget.timeoutMs;
     const timeoutMs = Number.isFinite(budget) ? Math.max(1, Math.min(Math.trunc(budget), 2_147_483_647)) : INBOX_LEASE_MS;
     const deadline = active?.deadline ?? now + timeoutMs;
-    if (!this.renewTurnInboxLease(ev, deadline, now)) return true;
+    this.store.atomic(() => {
+      for (const event of events) {
+        if (!this.renewTurnInboxLease(event, deadline, now)) throw new TransientSessionError("Inbox batch lease is no longer owned");
+      }
+    });
     const context = active ? undefined : this.memory.buildContextEnvelope(
       { ...this.memoryContextOptions(latest, { includePastMessages: false }), omitUnchanged: true },
       this.adapterContextDigests.get(adapter)
     );
-    const message = this.formatEventPrompt(ev) + (context?.changed && context.prompt ? `\n\n[Memory context update]\n${context.prompt}` : "");
+    const message = this.formatInboxBatch(events) + (context?.changed && context.prompt ? `\n\n[Memory context update]\n${context.prompt}` : "");
     this.recordTraceEvent({
       kind: "prompt", agentId, text: message,
       source: ev.payload.fromParent === true ? "parent" : ev.source, timestamp: nowIso()
@@ -880,7 +913,9 @@ export class SuperAgentOrchestrator implements ToolHost {
 
     if (active) {
       active.events.set(ev.id, ev);
-      if (check) active.checks.set(ev.id, check);
+      for (const [id, check] of checks) active.checks.set(id, check);
+      const mode = ev.payload.mode === "followUp" && ev.kind === "steer" ? "followUp"
+        : ev.priority === "human" || ev.kind === "steer" || ev.kind === "policy_change" ? "steer" : "followUp";
       const signal = active.controller.signal;
       const work = Promise.resolve().then(() => {
         signal.throwIfAborted();
@@ -896,23 +931,38 @@ export class SuperAgentOrchestrator implements ToolHost {
         this.handleInboxError(ev, error);
       }).finally(() => active.inputs.delete(input));
       active.inputs.add(input);
-      return true;
+      return;
     }
 
     latest.status = "running";
+    latest.inboxTurnId = makeId("turn");
     latest.updatedAt = nowIso();
     this.store.saveAgent(latest);
     const turn: RunningTurn = {
       controller: new AbortController(), deadline, timeout: new TurnTimeoutError(timeoutMs),
-      agentId, reportOnly: ev.kind === "report", scopeFences: this.store.listActiveScopeLeases(undefined, now, agentId).map(({ id, leaseEpoch }) => ({ id, leaseEpoch })),
+      agentId, reportOnly: events.every((event) => event.kind === "report"), exclusive: events.some((event) => event.kind === "report"),
+      scopeFences: this.store.listActiveScopeLeases(undefined, now, agentId).map(({ id, leaseEpoch }) => ({ id, leaseEpoch })),
       releasedWriteLeases: [],
-      checks: new Map(check ? [[ev.id, check]] : []), contextDigests: context?.digests,
-      events: new Map([[ev.id, ev]]), replies: new Map(), inputs: new Set(), work: new Set(), promise: Promise.resolve()
+      checks, contextDigests: context?.digests,
+      events: new Map(events.map((event) => [event.id, event])), replies: new Map(), inputs: new Set(), work: new Set(), promise: Promise.resolve()
     };
     this.runningTurns.set(agentId, turn);
     turn.promise = this.runTurn(latest, adapter, turn, ev.id, message)
       .catch((err) => this.reportBackgroundError(`Agent ${agentId} turn settlement failed`, err));
-    return true;
+  }
+
+  private expireRedundantWake(agentId: string, ev: ClaimedInboxEvent): boolean {
+    if (agentId !== this.rootAgentId || ev.kind !== "timer" || typeof ev.payload.waitId !== "string") return false;
+    return this.store.atomic(() => {
+      const wait = this.store.getResumeWait(String(ev.payload.waitId));
+      if (!wait?.metTurnId || !this.store.hasDeliveredTurnReport(wait.condition.target, wait.metTurnId)) return false;
+      const current = this.store.getInboxEvent(ev.id);
+      if (current?.status === "processing" && current.attempts === ev.attempts) {
+        this.store.expireInboxEvent(current, "Source turn report already delivered");
+        this.store.expireResumeWait(wait.id);
+      }
+      return true;
+    });
   }
 
   private renewTurnInboxLease(ev: ClaimedInboxEvent, deadline: number, now: number): boolean {
@@ -936,7 +986,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     try {
       const work = Promise.resolve().then(() => {
         controller.signal.throwIfAborted();
-        return this.toolTurn.run(turn, () => turn.reportOnly && adapter.promptReport
+        return this.toolTurn.run(turn, () => turn.exclusive && adapter.promptReport
           ? adapter.promptReport(text, controller.signal) : adapter.prompt(text, controller.signal));
       });
       this.trackTurnWork(turn, work);
@@ -956,15 +1006,22 @@ export class SuperAgentOrchestrator implements ToolHost {
     const nonTransientFailure = failure && !isTransientSessionError(failure.reason) ? failure : undefined;
     try {
       const settledSuccessfully = this.store.atomic(() => {
+        const now = Date.now();
+        const liveEvents = [...turn.events.values()].filter((ev) => this.store.getInboxEvent(ev.id)?.status !== "expired");
+        if (!failure && liveEvents.some((ev) => {
+          const current = this.store.getInboxEvent(ev.id);
+          return current?.status !== "processing" || current.attempts !== ev.attempts || (current.leaseUntil ?? 0) < now;
+        })) failure = { reason: new TransientSessionError("Inbox batch lease is no longer owned") };
+        const replyWithoutPrimary = liveEvents.some((ev) => ev.id === primaryId) ? undefined : turn.replies.get(primaryId);
         let settled = false;
-        for (const ev of turn.events.values()) {
+        for (const ev of liveEvents) {
           if (failure) {
             settled = this.persistInboxFailure(ev, failure.reason, node) || settled;
-          } else if (this.store.finishInboxEvent(ev.id, ev.attempts, "done")) {
+          } else if (this.store.finishInboxEvent(ev.id, ev.attempts, "done", undefined, now, node.id)) {
             settled = true;
             const check = turn.checks.get(ev.id);
             if (check) this.store.setKv(check.key, check.snapshot);
-            const reply = turn.replies.get(ev.id);
+            const reply = turn.replies.get(ev.id) ?? (ev === liveEvents[0] ? replyWithoutPrimary : undefined);
             if (node.id === this.rootAgentId && reply) this.persistOutbox(node.id, "info", "SuperAgent", reply);
           }
         }
@@ -988,7 +1045,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       if (settledSuccessfully && turn.contextDigests) this.adapterContextDigests.set(adapter, turn.contextDigests);
       this.flushOutbox();
     } finally {
-      if (nonTransientFailure && this.adapters.get(node.id) === adapter) {
+      if ((nonTransientFailure || this.store.getAgent(node.id)?.status === "stopped") && this.adapters.get(node.id) === adapter) {
         this.disposeAdapter(node.id);
       }
       this.runningTurns.delete(node.id);
@@ -1030,11 +1087,12 @@ export class SuperAgentOrchestrator implements ToolHost {
       : this.store.finishInboxEvent(ev.id, ev.attempts, "failed", message) ? "failed" : undefined;
     if (outcome === "failed") {
       const summary = this.store.getInboxEvent(ev.id)?.error ?? message;
+      if (node && this.store.getAgent(node.id)?.status === "stopped") return true;
       if (node?.parentId) {
         this.enqueueEvent({
           source: "agent", targetAgentId: node.parentId, threadId: node.parentId, kind: "report",
           priority: "normal", dedupeKey: eventKey("turn-failure", ev.id),
-          payload: { fromAgentId: node.id, kind: "failed", summary }
+          payload: { fromAgentId: node.id, kind: "failed", summary, sourceTurnId: node.inboxTurnId }
         });
       } else {
         this.persistOutbox(node?.id ?? ev.targetAgentId ?? this.rootAgentId, "error", "Inbox delivery failed", summary);
@@ -1086,6 +1144,7 @@ export class SuperAgentOrchestrator implements ToolHost {
           continue;
         }
         for (const ev of turn.events.values()) {
+          if (this.store.getInboxEvent(ev.id)?.status === "expired") continue;
           const renewalDue = ev.leaseUntil < turn.deadline + TURN_LEASE_GRACE_MS && ev.leaseUntil - now <= this.turnLeaseMs / 2;
           if (renewalDue && !this.renewTurnInboxLease(ev, turn.deadline, now)) {
             turn.controller.abort(new TransientSessionError("Inbox turn lease is no longer owned"));
@@ -1121,7 +1180,13 @@ export class SuperAgentOrchestrator implements ToolHost {
         for (const wait of this.store.listPendingResumeWaits()) {
           const file = wait.condition.type === "file_changed" ? fileSignature(wait.condition.target) : undefined;
           if (file === null) this.store.resetResumeFileBaseline(wait.id);
-          if (!evaluateResumeCondition(wait, now, file) || !this.store.markResumeWaitFired(wait.id, now)) continue;
+          if (!evaluateResumeCondition(wait, now, file)) continue;
+          if (wait.agentId === this.rootAgentId && wait.metTurnId &&
+            this.store.hasDeliveredTurnReport(wait.condition.target, wait.metTurnId)) {
+            this.store.expireResumeWait(wait.id);
+            continue;
+          }
+          if (!this.store.markResumeWaitFired(wait.id, now)) continue;
           this.enqueueEvent({
             source: "timer", targetAgentId: wait.agentId, threadId: wait.agentId,
             kind: "timer", priority: "normal", dedupeKey: eventKey("resume-wait", wait.id),
@@ -1308,6 +1373,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     const result = this.store.atomic<SpawnAgentResult>(() => {
       const saved = key === undefined ? undefined : this.getSpawnResult(key);
       if (saved) return saved;
+      if (this.store.getAgent(parentId)?.status === "stopped") return { ok: false, error: `Agent ${parentId} is stopped.` };
       if (leaseRepoRoot && scopePatterns.length > 0 && capabilities.workspaceMode !== "shared_ro") {
         const fenceError = this.turnScopeFenceError(parentId);
         if (fenceError) return { ok: false, error: fenceError };
@@ -1330,7 +1396,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       }
       this.enqueueEvent({
         source: "agent", targetAgentId: node.id, threadId: node.id, kind: "steer", priority: "normal",
-        dedupeKey: eventKey("spawn-task", node.id), payload: { text: req.task, fromParent: true }
+        dedupeKey: eventKey("spawn-task", node.id), payload: { text: req.task, fromParent: true, fromAgentId: parentId }
       });
       const created: SpawnAgentResult = { ok: true, agent: node, clampedCapabilities: clamped.length ? clamped : undefined };
       if (key !== undefined) this.store.setKv(key, created);
@@ -1353,6 +1419,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     const dedupeKey = eventKey("steer", fromAgentId, idempotencyKey);
     const result = this.store.atomic(() => {
       if (this.store.getInboxEventByDedupeKey(dedupeKey)) return { ok: true };
+      if (this.store.getAgent(fromAgentId)?.status === "stopped") return { ok: false, error: `Agent ${fromAgentId} is stopped.` };
       const target = this.store.getAgent(targetAgentId);
       if (!target) return { ok: false, error: `Agent ${targetAgentId} not found.` };
       if (target.status === "failed") this.resetAgentToIdle(target);
@@ -1363,7 +1430,7 @@ export class SuperAgentOrchestrator implements ToolHost {
       this.enqueueEvent({
         source: human ? "human" : "agent", targetAgentId: target.id, threadId: target.id,
         kind: "steer", priority: human ? "human" : "normal", dedupeKey,
-        payload: { text: `[Message from ${fromAgentId}]\n${message}`, mode, fromParent: !human }
+        payload: { text: `[Message from ${fromAgentId}]\n${message}`, mode, fromParent: !human, fromAgentId }
       });
       return { ok: true };
     });
@@ -1390,28 +1457,40 @@ export class SuperAgentOrchestrator implements ToolHost {
       const cur = queue.shift()!;
       toStop.push(cur);
       for (const child of allAgents) {
-        if (child.parentId === cur.id && isAgentActive(child.status)) {
+        if (child.parentId === cur.id) {
           queue.push(child);
         }
       }
     }
 
-    const stoppedIds: string[] = [];
-    for (const node of toStop) {
-      const adapter = this.adapters.get(node.id);
-      if (adapter) {
-        await adapter.abort().catch(() => undefined);
-        adapter.dispose();
-        this.adapters.delete(node.id);
+    const stoppedIds = this.store.atomic(() => {
+      const stopped: string[] = [];
+      for (const node of toStop) {
+        if (node.id !== targetAgentId && !isAgentActive(node.status)) continue;
+        node.status = "stopped";
+        node.updatedAt = nowIso();
+        node.lastReport = { kind: "blocked", summary: `Stopped: ${reason}`, at: node.updatedAt };
+        this.store.saveAgent(node);
+        this.store.releaseAgentScopeLeases(node.id);
+        stopped.push(node.id);
       }
-      node.status = "stopped";
-      node.lastReport = { kind: "blocked", summary: `Stopped: ${reason}`, at: nowIso() };
-      node.updatedAt = nowIso();
-      this.store.saveAgent(node);
-      this.store.releaseAgentScopeLeases(node.id);
-      stoppedIds.push(node.id);
-    }
-
+      this.store.expireStoppedAgentWork(toStop.map((node) => node.id));
+      return stopped;
+    });
+    await Promise.all(stoppedIds.map(async (id) => {
+      const turn = this.runningTurns.get(id);
+      if (turn) {
+        turn.controller.abort(new TransientSessionError(`Agent ${id} stopped`));
+        return;
+      }
+      const adapter = this.adapters.get(id);
+      if (adapter) {
+        this.adapters.delete(id);
+        try { await adapter.abort({ discardQueued: true }); }
+        catch (err) { this.reportBackgroundError(`Agent ${id} stop abort failed`, err); }
+        finally { adapter.dispose(); }
+      }
+    }));
     return { ok: true, stoppedIds };
   }
 
@@ -1466,6 +1545,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     if (original?.targetAgentId) return { ok: true, routedTo: original.targetAgentId };
     const node = this.store.getAgent(agentId);
     const parentId = node?.parentId ?? this.rootAgentId;
+    if (node?.status === "stopped") return { ok: false, routedTo: parentId };
     this.enqueueEvent({
       source: "agent",
       targetAgentId: parentId,
@@ -1500,7 +1580,8 @@ export class SuperAgentOrchestrator implements ToolHost {
       if (previousResult) return previousResult === true ? { ok: true } : previousResult;
       if (this.turnScopeFenceError(agentId)) return { ok: false };
       const node = this.store.getAgent(agentId);
-      if (!node) return { ok: false };
+      if (!node || node.status === "stopped") return { ok: false };
+      node.inboxTurnId ??= makeId("turn");
 
       const fingerprint = computeProgressFingerprint(kind, summary, details, options);
       const progress = observeProgress(fingerprint, options.progressClass, this.store.getLatestProgressObservation(agentId));
@@ -1527,7 +1608,7 @@ export class SuperAgentOrchestrator implements ToolHost {
         this.enqueueEvent({
           source: "agent", targetAgentId: node.parentId, threadId: node.parentId, kind: "report",
           priority: progress.repeatFuseTriggered || kind === "blocked" || kind === "failed" ? "human" : "normal", dedupeKey: key,
-          payload: { fromAgentId: agentId, kind, summary, details, ...observation }
+          payload: { fromAgentId: agentId, kind, summary, details, sourceTurnId: node.inboxTurnId, ...observation }
         });
       } else {
         this.store.setKv(key, reportResult);
@@ -1789,9 +1870,11 @@ export class SuperAgentOrchestrator implements ToolHost {
       const condition = parseResumeCondition(resumeWhen, node.workspace?.workingDir ?? process.cwd());
       const baseline = condition.type === "file_changed" ? fileSignature(condition.target) : null;
       if (baseline === undefined) throw new Error(`Cannot read file state for ${condition.target}.`);
-      const conditionMet = (condition.type === "agent_done" || condition.type === "agent_idle") &&
-        isTerminalStatus(this.store.getAgent(condition.target)?.status);
-      const wait: ResumeWait = { id, agentId, condition, message, status: "pending", createdAt: Date.now(), firedAt: null, baseline, conditionMet };
+      const target = condition.type === "agent_done" || condition.type === "agent_idle"
+        ? this.store.getAgent(condition.target) : undefined;
+      const conditionMet = isTerminalStatus(target?.status);
+      const wait: ResumeWait = { id, agentId, condition, message, status: target?.status === "stopped" ? "expired" : "pending",
+        createdAt: Date.now(), firedAt: null, baseline, conditionMet, metTurnId: conditionMet ? target?.inboxTurnId : undefined };
       this.store.insertResumeWait(wait);
       return wait;
     });

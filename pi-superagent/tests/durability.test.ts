@@ -196,10 +196,118 @@ describe("durable inbox leases", () => {
   });
 });
 
+describe("inbox expiry", () => {
+  it("expires queued reports, a fired wake, and pending waits for agents in a stopped subtree", async () => {
+    const prompt = vi.fn(async (_text: string) => ({ assistantText: "read" }));
+    const orch = makeOrch({ factory: { create: async ({ node }) => mockAdapter(node.id, node.id === "root" ? prompt : undefined) } });
+    await start(orch);
+    const parent = (await orch.spawnAgent("root", { systemPrompt: "parent", lifecycle: "ticket", task: "work" })).agent!;
+    const grandchild = (await orch.spawnAgent("root", { systemPrompt: "grandchild", lifecycle: "ticket", task: "work" })).agent!;
+    const bridge = (await orch.spawnAgent("root", { systemPrompt: "bridge", lifecycle: "ticket", task: "work" })).agent!;
+    await vi.advanceTimersByTimeAsync(0);
+    // Put the grandchild behind an already terminal intermediate node.
+    orch.store.saveAgent({ ...orch.store.getAgent(bridge.id)!, parentId: parent.id, status: "completed" });
+    orch.store.saveAgent({ ...orch.store.getAgent(grandchild.id)!, parentId: bridge.id });
+    await orch.pauseAgent("root", "root", "hold delivery");
+    const waits = [orch.waitCondition("root", `agent_idle:${parent.id}`, "parent idle"),
+      orch.waitCondition("root", `agent_done:${parent.id}`, "parent done"),
+      orch.waitCondition("root", `agent_idle:${grandchild.id}`, "grandchild idle"),
+      orch.waitCondition("root", `agent_done:${grandchild.id}`, "grandchild done")];
+    orch.store.saveAgent({ ...orch.store.getAgent(parent.id)!, status: "running" });
+    orch.store.saveAgent({ ...orch.store.getAgent(parent.id)!, status: "idle" });
+    expect(await orch.pollTimers()).toBe(1);
+    expect(orch.store.getResumeWait(waits[0].id)?.status).toBe("fired");
+    await Promise.all([orch.report(parent.id, "progress", "stale parent"), orch.report(grandchild.id, "progress", "stale descendant")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(inbox(orch).filter((ev) => ev.status === "pending")).toHaveLength(3);
+    expect((await orch.stopAgent("root", parent.id, "cancelled")).stoppedIds).toEqual([parent.id, grandchild.id]);
+    expect(waits.every((wait) => orch.store.getResumeWait(wait.id)?.status === "expired")).toBe(true);
+    const expired = inbox(orch).filter((ev) => ev.status === "expired");
+    expect(expired).toHaveLength(3);
+    expect(expired.map((ev) => ev.payload.summary).filter(Boolean)).toEqual(["stale parent", "stale descendant"]);
+    expect((await orch.report(grandchild.id, "progress", "late stale report")).ok).toBe(false);
+    orch.store.saveAgent({ ...orch.store.getAgent("root")!, status: "idle" });
+    expect(await orch.pollTimers()).toBe(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt).not.toHaveBeenCalled();
+  });
+
+  it("fences a claimed stale report if its source stops during recipient setup", async () => {
+    const setup = deferred<AgentSessionAdapter>();
+    const prompt = vi.fn(async (_text: string) => ({ assistantText: "read" }));
+    const orch = makeOrch({ factory: { create: async ({ node }) => node.id === "root" ? setup.promise : mockAdapter(node.id) } });
+    await start(orch);
+    const child = (await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" })).agent!;
+    await vi.advanceTimersByTimeAsync(0);
+    await orch.report(child.id, "progress", "claimed stale report");
+    await vi.advanceTimersByTimeAsync(0);
+    const report = inbox(orch).find((ev) => ev.kind === "report")!;
+    expect(report.status).toBe("processing");
+    await orch.stopAgent("root", child.id, "cancelled before delivery");
+    expect(orch.store.getInboxEvent(report.id)?.status).toBe("expired");
+    setup.resolve(mockAdapter("root", prompt));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt).not.toHaveBeenCalled();
+    expect(orch.store.getInboxEvent(report.id)?.status).toBe("expired");
+  });
+
+  it("expires an agent_done wake queued while root was consuming the matching ready report", async () => {
+    const complete = deferred<{ assistantText: string }>();
+    const prompt = vi.fn((_text: string) => complete.promise);
+    const orch = makeOrch({ factory: { create: async ({ node }) => mockAdapter(node.id, node.id === "root" ? prompt : undefined) } });
+    await start(orch);
+    const child = (await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" })).agent!;
+    await vi.advanceTimersByTimeAsync(0);
+    const wait = orch.waitCondition("root", `agent_done:${child.id}`, "redundant completed wake");
+    await orch.report(child.id, "ready", "result ready");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await orch.pollTimers()).toBe(1);
+    await vi.advanceTimersByTimeAsync(0);
+    const wake = inbox(orch).find((ev) => ev.payload.waitId === wait.id)!;
+    expect(wake.status).toBe("pending");
+    complete.resolve({ assistantText: "received" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orch.store.getInboxEvent(wake.id)?.status).toBe("expired");
+    expect(orch.store.getResumeWait(wait.id)?.status).toBe("expired");
+    expect(prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates a later agent_idle wake only for the delivered report's source turn", async () => {
+    const finishChild = deferred<{ assistantText: string }>();
+    const prompt = vi.fn(async (_text: string) => ({ assistantText: "read" }));
+    const orch = makeOrch({ factory: { create: async ({ node }) => mockAdapter(node.id,
+      node.id === "root" ? prompt : () => finishChild.promise) } });
+    await start(orch);
+    const child = (await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" })).agent!;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orch.store.getAgent(child.id)?.status).toBe("running");
+    const wait = orch.waitCondition("root", `agent_idle:${child.id}`, "duplicate wake");
+    await orch.report(child.id, "milestone", "checkpoint received");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt).toHaveBeenCalledTimes(1);
+    expect(orch.store.getResumeWait(wait.id)?.status).toBe("pending");
+    finishChild.resolve({ assistantText: "completed" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await orch.pollTimers()).toBe(0);
+    expect(orch.store.getResumeWait(wait.id)?.status).toBe("expired");
+    expect(inbox(orch).some((ev) => ev.payload.waitId === wait.id)).toBe(false);
+
+    const fresh = orch.waitCondition("root", `agent_idle:${child.id}`, "genuine next wake");
+    await orch.steerAgent("root", child.id, "do new work");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await orch.pollTimers()).toBe(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orch.store.getResumeWait(fresh.id)?.status).toBe("fired");
+    expect(prompt.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining("checkpoint received"), expect.stringContaining("genuine next wake")
+    ]);
+  });
+});
+
 describe("concurrent child report delivery", () => {
-  it("keeps concurrent reports in SQLite while root steers, then acknowledges each completed report turn", async () => {
+  it("keeps concurrent reports in SQLite while root steers, then acknowledges one combined turn", async () => {
     const busy = deferred<void>();
-    const completions = Array.from({ length: 4 }, () => deferred<void>());
+    const completion = deferred<void>();
     let listener!: (event: unknown) => void;
     let streaming = false;
     const complete = () => listener({ type: "message_end", message: {
@@ -217,7 +325,7 @@ describe("concurrent child report delivery", () => {
     });
     const sendCustomMessage = vi.fn(async (_message: { customType: string; content: string }, _options: { triggerTurn: boolean }) => {
       streaming = true;
-      await completions[sendCustomMessage.mock.calls.length - 1].promise;
+      await completion.promise;
       streaming = false;
       complete();
     });
@@ -229,7 +337,7 @@ describe("concurrent child report delivery", () => {
       } as unknown as AgentSession) } });
     await start(orch);
     const children = [];
-    for (let i = 0; i < completions.length; i++) {
+    for (let i = 0; i < 4; i++) {
       const { agent } = await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" });
       children.push(agent!.id);
     }
@@ -261,24 +369,68 @@ describe("concurrent child report delivery", () => {
     const duringReport = await orch.handleHumanInput("human during report");
     await vi.advanceTimersByTimeAsync(0);
     expect(orch.store.getInboxEvent(duringReport.eventId)).toMatchObject({ status: "pending", attempts: 0 });
-    const orderedChildren = [children[3], ...children.slice(0, 3)];
-    for (const [i, child] of orderedChildren.entries()) {
-      expect(sendCustomMessage).toHaveBeenCalledTimes(i + 1);
-      expect(sendCustomMessage).toHaveBeenLastCalledWith({
+    expect(sendCustomMessage).toHaveBeenCalledTimes(1);
+    for (const child of children) {
+      expect(sendCustomMessage).toHaveBeenCalledWith({
         customType: "superagent-child-report", content: expect.stringContaining(`[Child Report from ${child} |`), display: true
       }, { triggerTurn: true });
-      expect(rows().find((item) => item.payload.fromAgentId === child)).toMatchObject({ status: "processing", attempts: 1 });
-      expect(rows().filter((item) => item.status === "done")).toHaveLength(i);
-      expect(rows().filter((item) => item.status === "pending")).toHaveLength(orderedChildren.length - i - 1);
-      completions[i].resolve();
-      await vi.advanceTimersByTimeAsync(0);
     }
+    expect(rows().map((item) => [item.status, item.attempts])).toEqual(children.map(() => ["processing", 1]));
+    completion.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(rows().map((item) => [item.status, item.attempts])).toEqual(children.map(() => ["done", 1]));
     expect(orch.store.getInboxEvent(duringReport.eventId)?.status).toBe("done");
     expect(prompt.mock.calls.map(([text, opts]) => [text, opts?.streamingBehavior]).at(-1)).toEqual(["human during report", undefined]);
   });
 
-  it("retries a report after a run without a new assistant response and after its nominal retry budget", async () => {
+  it("folds ten queued progress reports into ready and settles the whole batch only after consumption", async () => {
+    const completion = deferred<{ assistantText: string }>();
+    const prompt = vi.fn((_text: string) => completion.promise);
+    const orch = makeOrch({ factory: { create: async ({ node }) => mockAdapter(node.id, node.id === "root" ? prompt : undefined) } });
+    await start(orch);
+    const { agent: child } = await orch.spawnAgent("root", { systemPrompt: "helper", lifecycle: "ticket", task: "work" });
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.all([
+      ...Array.from({ length: 10 }, (_, i) => orch.report(child!.id, "progress", `old update ${i}`)),
+      orch.report(child!.id, "ready", "ready result")
+    ]);
+    await vi.advanceTimersByTimeAsync(0);
+    const rows = () => inbox(orch).filter((ev) => ev.kind === "report");
+    expect(prompt).toHaveBeenCalledTimes(1);
+    expect(prompt.mock.calls[0]).toEqual([expect.stringContaining("ready result\n(+10 earlier progress folded)"), expect.any(AbortSignal)]);
+    expect(prompt.mock.calls[0][0]).not.toContain("old update");
+    expect(rows()).toHaveLength(11);
+    expect(rows().every((ev) => ev.status === "processing")).toBe(true);
+    completion.resolve({ assistantText: "read" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rows().every((ev) => ev.status === "done")).toBe(true);
+  });
+
+  it("preserves latest progress from a deeper agent, including progress posted after a milestone", async () => {
+    const prompt = vi.fn(async (_text: string) => ({ assistantText: "read" }));
+    const orch = makeOrch({ factory: { create: async ({ node }) => mockAdapter(node.id, node.id === "root" ? prompt : undefined) } });
+    await start(orch);
+    // A retired or pruned parent routes its child's reports to root.
+    const report = (id: string, fromAgentId: string, kind: string, targetAgentId = "retired-parent") =>
+      orch.store.enqueueInbox(event(id, { kind: "report", source: "agent", targetAgentId,
+        payload: { fromAgentId, kind, summary: id } }));
+    report("prior update", "grandchild", "progress");
+    report("checkpoint", "grandchild", "milestone");
+    report("stale trailing update", "grandchild", "progress");
+    report("latest update", "grandchild", "progress");
+    report("another agent update", "child", "progress", "root");
+    orch.store.enqueueInbox(event("timer", { kind: "timer", source: "timer", payload: { label: "timer", message: "timer payload" } }));
+    await orch.pollTimers();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt).toHaveBeenCalledTimes(1);
+    const message = prompt.mock.calls[0][0];
+    for (const summary of ["checkpoint\n(+1 earlier progress folded)", "latest update\n(+1 earlier progress folded)",
+      "another agent update", "timer payload"]) expect(message).toContain(summary);
+    expect(message).not.toMatch(/prior update|stale trailing update/);
+    expect(inbox(orch).every((ev) => ev.status === "done" && ev.deliveredToAgentId === "root")).toBe(true);
+  });
+
+  it("retries every folded row after a run without a new assistant response, even past its nominal retry budget", async () => {
     let listener!: (event: unknown) => void;
     const sendCustomMessage = vi.fn(async () => {
       if (sendCustomMessage.mock.calls.length === 1) return;
@@ -289,13 +441,19 @@ describe("concurrent child report delivery", () => {
       subscribe: (fn: typeof listener) => { listener = fn; return () => {}; }, abort: async () => {}, clearQueue() {}, dispose() {}
     } as unknown as AgentSession) } });
     await start(orch);
-    orch.store.enqueueInbox(event("report-retry", { kind: "report", source: "agent", maxAttempts: 1,
-      payload: { fromAgentId: "child", kind: "ready", summary: "finished" } }));
+    for (const kind of ["progress", "ready"]) {
+      orch.store.enqueueInbox(event(kind, { kind: "report", source: "agent", maxAttempts: 1,
+        payload: { fromAgentId: "child", kind, summary: kind } }));
+    }
     await orch.pollTimers();
     await vi.advanceTimersByTimeAsync(0);
-    expect(orch.store.getInboxEvent("report-retry")).toMatchObject({ status: "pending", attempts: 1 });
+    expect(inbox(orch)).toMatchObject([ { status: "pending", attempts: 1 }, { status: "pending", attempts: 1 } ]);
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(orch.store.getInboxEvent("report-retry")).toMatchObject({ status: "done", attempts: 2 });
+    expect(inbox(orch)).toMatchObject([ { status: "done", attempts: 2 }, { status: "done", attempts: 2 } ]);
+    expect(sendCustomMessage).toHaveBeenCalledTimes(2);
+    expect(sendCustomMessage.mock.lastCall).toEqual([
+      expect.objectContaining({ content: expect.stringContaining("(+1 earlier progress folded)") }), { triggerTurn: true }
+    ]);
   });
 
   it("reclaims a report after an expired lease without accepting the old attempt's acknowledgement", () => {

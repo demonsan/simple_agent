@@ -13,7 +13,7 @@ import type {
   ScopeLeaseFence,
   TimerRecord
 } from "../core/model.js";
-import { DEFAULT_SCOPE_LEASE_TTL_MS, isAgentActive } from "../core/model.js";
+import { ACTIVE_AGENT_STATUSES, DEFAULT_SCOPE_LEASE_TTL_MS, isAgentActive } from "../core/model.js";
 import type { ProgressClass, ProgressObservation } from "../core/progress-fuse.js";
 import type { ResumeCondition, ResumeWait } from "../core/resume-conditions.js";
 import { nowIso } from "../core/ids.js";
@@ -135,14 +135,14 @@ function readInboxRow(row: InboxRow): InboxEvent & { attempts: number; maxAttemp
 type ResumeWaitRow = {
   id: string; agent_id: string; condition_type: ResumeCondition["type"]; condition_target: string;
   message: string; status: ResumeWait["status"]; created_at: number; fired_at: number | null;
-  baseline: string | null; condition_met: number;
+  baseline: string | null; condition_met: number; met_turn_id: string | null;
 };
 
 function readResumeWait(row: ResumeWaitRow): ResumeWait {
   return {
     id: row.id, agentId: row.agent_id, condition: { type: row.condition_type, target: row.condition_target },
     message: row.message, status: row.status, createdAt: row.created_at, firedAt: row.fired_at,
-    baseline: row.baseline, conditionMet: !!row.condition_met
+    baseline: row.baseline, conditionMet: !!row.condition_met, metTurnId: row.met_turn_id ?? undefined
   };
 }
 
@@ -260,21 +260,6 @@ export class SuperAgentStore {
       CREATE INDEX IF NOT EXISTS idx_resume_pending ON resume_waits(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_resume_target ON resume_waits(condition_target, status, condition_type);
 
-      CREATE TRIGGER IF NOT EXISTS mark_resume_agent_transition AFTER UPDATE OF status ON agents
-      WHEN NEW.status <> OLD.status AND NEW.status IN ('idle', 'completed', 'stopped', 'failed')
-      BEGIN
-        UPDATE resume_waits SET condition_met = 1
-        WHERE status = 'pending' AND condition_target = NEW.id
-          AND (condition_type = 'agent_idle' OR (condition_type = 'agent_done' AND NEW.status <> 'idle'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS mark_resume_agent_created AFTER INSERT ON agents
-      WHEN NEW.status IN ('idle', 'completed', 'stopped', 'failed')
-      BEGIN
-        UPDATE resume_waits SET condition_met = 1
-        WHERE status = 'pending' AND condition_target = NEW.id
-          AND (condition_type = 'agent_idle' OR (condition_type = 'agent_done' AND NEW.status <> 'idle'));
-      END;
-
       CREATE TABLE IF NOT EXISTS policy (
         version INTEGER PRIMARY KEY,
         updated_at TEXT NOT NULL,
@@ -319,6 +304,29 @@ export class SuperAgentStore {
       CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_records(model_spec);
     `);
     this.atomic(() => {
+      const waitColumns = this.db.prepare("PRAGMA table_info(resume_waits)").all();
+      if (!waitColumns.some((row) => row.name === "met_turn_id")) {
+        this.db.exec(`
+          ALTER TABLE resume_waits ADD COLUMN met_turn_id TEXT;
+          DROP TRIGGER IF EXISTS mark_resume_agent_transition;
+          DROP TRIGGER IF EXISTS mark_resume_agent_created;
+        `);
+      }
+      // Latch the first matching transition so a later turn cannot change its identity.
+      for (const [name, trigger, predicate] of [
+        ["transition", "UPDATE OF status", "NEW.status <> OLD.status AND "],
+        ["created", "INSERT", ""]
+      ]) {
+        this.db.exec(`
+          CREATE TRIGGER IF NOT EXISTS mark_resume_agent_${name} AFTER ${trigger} ON agents
+          WHEN ${predicate}NEW.status IN ('idle', 'completed', 'failed')
+          BEGIN
+            UPDATE resume_waits SET condition_met = 1, met_turn_id = json_extract(NEW.data, '$.inboxTurnId')
+            WHERE status = 'pending' AND condition_met = 0 AND condition_target = NEW.id
+              AND (condition_type = 'agent_idle' OR (condition_type = 'agent_done' AND NEW.status <> 'idle'));
+          END;
+        `);
+      }
       const columns = new Set(this.db.prepare("PRAGMA table_info(inbox)").all().map((row) => row.name));
       for (const [name, type] of [
         ["lease_until", "INTEGER"],
@@ -526,34 +534,48 @@ export class SuperAgentStore {
 
   /** Claim the next eligible event, prioritizing human input. The attempt number fences late writers. */
   claimNextInboxEvent(now = Date.now(), leaseMs = INBOX_LEASE_MS, busyAgentIds: string[] = [], activeAgentIds: string[] = []): ClaimedInboxEvent | undefined {
+    return this.claimInboxBatch(now, leaseMs, busyAgentIds, activeAgentIds, true)?.events[0];
+  }
+
+  claimInboxBatch(now: number, leaseMs: number, busyAgentIds: string[], activeAgentIds: string[], single = false):
+    { recipientId: string; events: ClaimedInboxEvent[] } | undefined {
     return this.atomic(() => {
-      const row = this.db.prepare(`
-        SELECT * FROM inbox
-        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-          AND coalesce(json_extract(data, '$.targetAgentId'), 'root') NOT IN (SELECT value FROM json_each(?))
-          AND (json_extract(data, '$.kind') <> 'report'
-            OR coalesce(json_extract(data, '$.targetAgentId'), 'root') NOT IN (SELECT value FROM json_each(?)))
-          AND NOT EXISTS (
-            SELECT 1 FROM agents
-            WHERE agents.id = coalesce(json_extract(inbox.data, '$.targetAgentId'), 'root')
-              AND (agents.status = 'paused' OR (agents.status = 'waiting_approval'
-                AND json_extract(inbox.data, '$.kind') <> 'approval_response'))
-              AND json_extract(inbox.data, '$.source') <> 'human'
-              AND NOT (json_extract(inbox.data, '$.kind') = 'steer'
-                AND coalesce(json_extract(inbox.data, '$.payload.fromParent'), 0) = 1)
-          )
-        ORDER BY CASE priority WHEN 'human' THEN 0 ELSE 1 END, created_at, rowid
-        LIMIT 1
-      `).get(now, JSON.stringify(busyAgentIds), JSON.stringify(activeAgentIds)) as InboxRow | undefined;
-      if (!row) return undefined;
-      const ev: ClaimedInboxEvent = {
-        ...readInboxRow(row), status: "processing", leaseUntil: now + leaseMs,
-        attempts: row.attempts + 1, nextAttemptAt: null
-      };
-      this.db.prepare(`
+      const rows = this.db.prepare(`
+        WITH due AS (
+          SELECT inbox.*, inbox.rowid AS seq, agents.status AS target_status,
+            json_extract(inbox.data, '$.kind') AS kind, json_extract(inbox.data, '$.source') AS source,
+            CASE WHEN (agents.status IS NULL OR agents.status NOT IN (SELECT value FROM json_each(?)))
+              AND (json_extract(inbox.data, '$.kind') IN ('report', 'handback') OR
+                (json_extract(inbox.data, '$.source') = 'human' AND json_extract(inbox.data, '$.kind') <> 'approval_response'))
+              THEN 'root' ELSE coalesce(json_extract(inbox.data, '$.targetAgentId'), 'root') END AS recipient
+          FROM inbox LEFT JOIN agents ON agents.id = coalesce(json_extract(inbox.data, '$.targetAgentId'), 'root')
+          WHERE inbox.status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+        ), eligible AS (
+          SELECT * FROM due
+          WHERE recipient NOT IN (SELECT value FROM json_each(?))
+            AND (kind <> 'report' OR recipient NOT IN (SELECT value FROM json_each(?)))
+            AND NOT ((target_status = 'paused' OR (target_status = 'waiting_approval' AND kind <> 'approval_response'))
+              AND source <> 'human' AND NOT (kind = 'steer' AND coalesce(json_extract(data, '$.payload.fromParent'), 0) = 1)
+              AND target_status IS NOT NULL)
+        ), first AS (
+          SELECT seq, recipient FROM eligible ORDER BY CASE priority WHEN 'human' THEN 0 ELSE 1 END, created_at, seq LIMIT 1
+        )
+        SELECT eligible.* FROM eligible JOIN first USING (recipient)
+        WHERE eligible.seq = first.seq OR (? = 0 AND recipient NOT IN (SELECT value FROM json_each(?)))
+        ORDER BY eligible.seq
+      `).all(JSON.stringify([...ACTIVE_AGENT_STATUSES]), now, JSON.stringify(busyAgentIds),
+        JSON.stringify(activeAgentIds), +single, JSON.stringify(activeAgentIds)) as (InboxRow & { recipient: string })[];
+      if (!rows.length) return undefined;
+      const update = this.db.prepare(`
         UPDATE inbox SET status = 'processing', lease_until = ?, attempts = ?, next_attempt_at = NULL, data = ? WHERE id = ?
-      `).run(ev.leaseUntil, ev.attempts, JSON.stringify(ev), ev.id);
-      return ev;
+      `);
+      const events = rows.map((row): ClaimedInboxEvent => {
+        const ev = { ...readInboxRow(row), status: "processing" as const, leaseUntil: now + leaseMs,
+          attempts: row.attempts + 1, nextAttemptAt: null };
+        update.run(ev.leaseUntil, ev.attempts, JSON.stringify(ev), ev.id);
+        return ev;
+      });
+      return { recipientId: rows[0].recipient, events };
     });
   }
 
@@ -579,13 +601,14 @@ export class SuperAgentStore {
     });
   }
 
-  finishInboxEvent(id: string, attempt: number, status: "done" | "failed", error?: string, now = Date.now()): boolean {
+  finishInboxEvent(id: string, attempt: number, status: "done" | "failed", error?: string, now = Date.now(), deliveredToAgentId?: string): boolean {
     return this.atomic(() => {
       const ev = this.getInboxEvent(id);
       if (ev?.status !== "processing" || ev.attempts !== attempt || ev.leaseUntil == null || ev.leaseUntil < now) return false;
       ev.status = status;
       ev.processedAt = new Date(now).toISOString();
       ev.error = error;
+      ev.deliveredToAgentId = deliveredToAgentId;
       ev.nextAttemptAt = null;
       this.clearInboxLease(ev);
       return true;
@@ -629,6 +652,41 @@ export class SuperAgentStore {
     }
     this.clearInboxLease(ev);
     return ev.status;
+  }
+
+  expireInboxEvent(ev: InboxEvent, reason: string, now = Date.now()): void {
+    ev.status = "expired";
+    ev.processedAt = new Date(now).toISOString();
+    ev.error = reason;
+    ev.nextAttemptAt = null;
+    this.clearInboxLease(ev);
+  }
+
+  expireStoppedAgentWork(agentIds: string[]): void {
+    const ids = JSON.stringify(agentIds);
+    this.atomic(() => {
+      const rows = this.db.prepare(`
+        SELECT * FROM inbox WHERE status IN ('pending', 'processing') AND (
+          (json_extract(data, '$.source') = 'agent' AND coalesce(json_extract(data, '$.payload.fromAgentId'),
+            CASE WHEN json_extract(data, '$.kind') = 'steer' AND json_valid(dedupe_key) THEN
+              CASE WHEN json_extract(dedupe_key, '$[0]') = 'steer' THEN json_extract(dedupe_key, '$[1]') END
+            END
+          ) IN (SELECT value FROM json_each(?))) OR
+          json_extract(data, '$.payload.waitId') IN (
+            SELECT id FROM resume_waits WHERE condition_type IN ('agent_idle', 'agent_done')
+              AND condition_target IN (SELECT value FROM json_each(?))
+          )
+        )
+      `).all(ids, ids) as InboxRow[];
+      for (const row of rows) this.expireInboxEvent(readInboxRow(row), "Stopped agent");
+      this.db.prepare(`
+        UPDATE resume_waits SET status = 'expired' WHERE status IN ('pending', 'fired')
+          AND condition_type IN ('agent_idle', 'agent_done') AND condition_target IN (SELECT value FROM json_each(?))
+          AND (status = 'pending' OR NOT EXISTS (
+            SELECT 1 FROM inbox WHERE status = 'done' AND json_extract(data, '$.payload.waitId') = resume_waits.id
+          ))
+      `).run(ids);
+    });
   }
 
   private clearInboxLease(ev: InboxEvent): void {
@@ -685,10 +743,24 @@ export class SuperAgentStore {
 
   insertResumeWait(wait: ResumeWait): void {
     this.db.prepare(`
-      INSERT INTO resume_waits (id, agent_id, condition_type, condition_target, message, status, created_at, fired_at, baseline, condition_met)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO resume_waits (id, agent_id, condition_type, condition_target, message, status, created_at, fired_at, baseline, condition_met, met_turn_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(wait.id, wait.agentId, wait.condition.type, wait.condition.target, wait.message,
-      wait.status, wait.createdAt, wait.firedAt, wait.baseline, +wait.conditionMet);
+      wait.status, wait.createdAt, wait.firedAt, wait.baseline, +wait.conditionMet, wait.metTurnId ?? null);
+  }
+
+  expireResumeWait(id: string): void {
+    this.db.prepare("UPDATE resume_waits SET status = 'expired' WHERE id = ? AND status IN ('pending', 'fired')").run(id);
+  }
+
+  hasDeliveredTurnReport(agentId: string, sourceTurnId: string): boolean {
+    return this.db.prepare(`
+      SELECT 1 FROM inbox WHERE status = 'done' AND json_extract(data, '$.deliveredToAgentId') = 'root'
+        AND json_extract(data, '$.kind') = 'report'
+        AND json_extract(data, '$.payload.kind') IN ('milestone', 'ready', 'failed', 'blocked')
+        AND json_extract(data, '$.payload.fromAgentId') = ? AND json_extract(data, '$.payload.sourceTurnId') = ?
+      LIMIT 1
+    `).get(agentId, sourceTurnId) !== undefined;
   }
 
   getResumeWait(id: string): ResumeWait | undefined {

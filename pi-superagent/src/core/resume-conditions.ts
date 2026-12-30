@@ -12,11 +12,12 @@ export interface ResumeWait {
   agentId: string;
   condition: ResumeCondition;
   message: string;
-  status: "pending" | "fired";
+  status: "pending" | "fired" | "expired";
   createdAt: number;
   firedAt: number | null;
   baseline: string | null;
   conditionMet: boolean;
+  metTurnId?: string;
 }
 
 export function parseResumeCondition(value: string, cwd: string): ResumeCondition {

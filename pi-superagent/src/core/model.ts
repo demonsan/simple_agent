@@ -99,6 +99,7 @@ export interface AgentNode {
   model?: string;
   thinkingLevel?: ThinkingLevel;
   sessionFile?: string;
+  inboxTurnId?: string;
   taskSummary: string;
   lastReport?: AgentReport;
   createdAt: string;
@@ -125,7 +126,7 @@ export interface InboxEvent {
   priority: EventPriority;
   payload: Record<string, unknown>;
   dedupeKey?: string;
-  status: "pending" | "processing" | "done" | "failed";
+  status: "pending" | "processing" | "done" | "failed" | "expired";
   leaseUntil?: number | null;
   attempts?: number;
   maxAttempts?: number;
@@ -133,6 +134,7 @@ export interface InboxEvent {
   error?: string;
   createdAt: string;
   processedAt?: string;
+  deliveredToAgentId?: string;
 }
 
 export interface TimerRecord {
