@@ -9,12 +9,14 @@ import {
   DefaultResourceLoader,
   getAgentDir,
   ModelRegistry,
-  ModelRuntime,
+  type ModelRuntime,
   SessionManager,
   SettingsManager,
   type AgentSession
 } from "@earendil-works/pi-coding-agent";
 import { TransientSessionError } from "./turn-timeout.js";
+import { assertClaudeEnvironmentAllowed, assertClaudeModelAllowed, ClaudeExclusionError, type GuardedModel } from "../core/claude-guard.js";
+import { assertPiModelAllowed, createGuardedPiModelRuntime } from "./pi-claude-guard.js";
 import type {
   AgentSessionAdapter,
   AgentToolActivityEvent,
@@ -37,7 +39,7 @@ type AssistantMessage = Extract<AgentSession["messages"][number], { role: "assis
 
 const BUILTIN_CODING_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
 
-export interface ModelCandidate {
+export interface ModelCandidate extends GuardedModel {
   provider: string;
   id: string;
   name?: string;
@@ -63,6 +65,18 @@ export function resolveNodeModel<TModel extends ModelCandidate>(
 ): TModel | undefined {
   const query = modelSpec?.trim();
   if (!query) return undefined;
+  assertClaudeModelAllowed({ spec: query });
+  const resolved = lookupNodeModel(query, lookup);
+  assertClaudeModelAllowed(resolved);
+  if (!resolved && !/^(?:inherit|default)$/i.test(query)) {
+    const lower = query.toLowerCase();
+    assertClaudeModelAllowed(lookup.getAll?.().find((model) =>
+      model.id.toLowerCase() === lower || `${model.provider}/${model.id}`.toLowerCase() === lower));
+  }
+  return resolved;
+}
+
+function lookupNodeModel<TModel extends ModelCandidate>(query: string, lookup: ModelLookup<TModel>): TModel | undefined {
 
   const lower = query.toLowerCase();
   if (lower === "inherit" || lower === "default") return undefined;
@@ -372,7 +386,28 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
 }
 
 export class PiSessionAdapterFactory implements SessionAdapterFactory {
+  async validateModel(spec: string): Promise<void> {
+    assertClaudeEnvironmentAllowed();
+    assertClaudeModelAllowed({ spec });
+    const runtime = await createGuardedPiModelRuntime({ refresh: false }).catch((error: unknown) => {
+      if (error instanceof ClaudeExclusionError) throw error;
+      return undefined; // The session factory validates again against the actual registry.
+    });
+    if (!runtime) return;
+    try {
+      assertPiModelAllowed(runtime, resolveNodeModel(spec, new ModelRegistry(runtime)));
+    } finally {
+      await runtime.dispose();
+    }
+  }
+
   async create(ctx: CreateAdapterContext): Promise<AgentSessionAdapter> {
+    assertClaudeEnvironmentAllowed();
+    assertClaudeModelAllowed({ spec: ctx.node.model });
+    const settingsManager = SettingsManager.create(ctx.cwd);
+    const provider = settingsManager.getDefaultProvider();
+    const id = settingsManager.getDefaultModel();
+    assertClaudeModelAllowed({ provider, id });
     const agentSessionsDir = path.join(ctx.sessionsDir, ctx.node.id);
     fs.mkdirSync(agentSessionsDir, { recursive: true });
 
@@ -393,9 +428,6 @@ export class PiSessionAdapterFactory implements SessionAdapterFactory {
       extensionFactories,
       appendSystemPromptOverride: (base) => [...base, ctx.systemPrompt]
     });
-    await resourceLoader.reload();
-
-    const settingsManager = SettingsManager.create(ctx.cwd);
     const extraDefaultTools: string[] = [];
     for (const t of ctx.node.capabilities.tools) {
       if (t === "grep" || t === "find" || t === "ls") {
@@ -423,29 +455,51 @@ export class PiSessionAdapterFactory implements SessionAdapterFactory {
     let resolvedModel: ReturnType<ModelRegistry["find"]> | undefined;
     if (ctx.node.model && ctx.node.model.trim()) {
       try {
-        modelRuntime = await ModelRuntime.create();
+        modelRuntime = await createGuardedPiModelRuntime();
         const registry = new ModelRegistry(modelRuntime);
         resolvedModel = resolveNodeModel(ctx.node.model, registry);
-      } catch {
+        assertPiModelAllowed(modelRuntime, resolvedModel);
+      } catch (error) {
+        await modelRuntime?.dispose();
+        if (error instanceof ClaudeExclusionError) throw error;
         // Gracefully fall back to default model if Pi model runtime cannot be initialized
         modelRuntime = undefined;
         resolvedModel = undefined;
       }
     }
-
-    const { session } = await createAgentSession({
-      cwd: ctx.cwd,
-      excludeTools,
-      resourceLoader,
-      settingsManager,
-      sessionManager,
-      modelRuntime,
-      model: resolvedModel,
-      thinkingLevel: ctx.node.thinkingLevel
-    });
-
-    // Emits session_start so MCP servers (e.g. commons_remote) and external extensions initialize.
-    await session.bindExtensions({});
+    modelRuntime ??= await createGuardedPiModelRuntime();
+    let session: AgentSession | undefined;
+    try {
+      assertPiModelAllowed(modelRuntime, { provider, id });
+      if (provider && id) assertPiModelAllowed(modelRuntime, modelRuntime.getModel(provider, id));
+      if (!resolvedModel) {
+        const saved = sessionManager.buildSessionContext();
+        if (saved.messages.length > 0 && saved.model) {
+          const { provider, modelId: id } = saved.model;
+          assertPiModelAllowed(modelRuntime, { provider, id });
+          assertPiModelAllowed(modelRuntime, modelRuntime.getModel(provider, id));
+        }
+      }
+      await resourceLoader.reload();
+      ({ session } = await createAgentSession({
+        cwd: ctx.cwd,
+        excludeTools,
+        resourceLoader,
+        settingsManager,
+        sessionManager,
+        modelRuntime,
+        model: resolvedModel,
+        thinkingLevel: ctx.node.thinkingLevel
+      }));
+      // Includes Pi's implicit defaults, fallback selection and restored sessions.
+      assertPiModelAllowed(modelRuntime, session.model);
+      await session.bindExtensions({});
+      assertPiModelAllowed(modelRuntime, session.model);
+    } catch (error) {
+      session?.dispose();
+      await modelRuntime.dispose();
+      throw error;
+    }
 
     return new PiAgentSessionAdapter(ctx.node.id, session, {
       onTextDelta: ctx.onTextDelta,

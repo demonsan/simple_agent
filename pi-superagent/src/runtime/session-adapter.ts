@@ -50,5 +50,6 @@ export interface CreateAdapterContext {
 }
 
 export interface SessionAdapterFactory {
+  validateModel?(spec: string): Promise<void>;
   create(ctx: CreateAdapterContext): Promise<AgentSessionAdapter>;
 }

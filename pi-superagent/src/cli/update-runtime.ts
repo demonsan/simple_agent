@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertClaudeEnvironmentAllowed } from "../core/claude-guard.js";
 
 const entryPoint = fileURLToPath(import.meta.url);
 const packageRoot = path.resolve(path.dirname(entryPoint), "../..");
@@ -60,6 +61,7 @@ const defaultIO: UpdateIO = {
 };
 
 export function runRuntimeUpdate(args: readonly string[], io: UpdateIO = defaultIO): void {
+  assertClaudeEnvironmentAllowed();
   const mode = parseUpdateArgs(args);
   const before = packages.map((name) => ({ name, version: io.installedVersion(name) }));
   if (mode === "check") {

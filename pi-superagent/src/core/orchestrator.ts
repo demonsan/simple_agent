@@ -27,6 +27,7 @@ import {
   type ScopeLeaseFence,
   type TimerRecord
 } from "./model.js";
+import { assertClaudeEnvironmentAllowed, assertClaudeModelAllowed, ClaudeExclusionError } from "./claude-guard.js";
 import { BlueprintRegistry } from "./registry.js";
 import { BillingService } from "../billing/billing.js";
 import { canWriteMemorySection, MemoryStore, type MemoryReadSection, type MemorySection } from "../memory/memory.js";
@@ -173,6 +174,7 @@ export class SuperAgentOrchestrator implements ToolHost {
     private readonly config: OrchestratorConfig,
     private readonly adapterFactory: SessionAdapterFactory
   ) {
+    assertClaudeEnvironmentAllowed();
     fs.mkdirSync(config.stateDir, { recursive: true });
     this.sessionsDir = path.join(config.stateDir, "sessions");
     fs.mkdirSync(this.sessionsDir, { recursive: true });
@@ -190,18 +192,21 @@ export class SuperAgentOrchestrator implements ToolHost {
   }
 
   async start(beforeInbox?: () => void | Promise<void>): Promise<AgentNode> {
+    assertClaudeEnvironmentAllowed();
     if (this.started) {
       return this.store.getAgent(this.rootAgentId)!;
     }
-    this.started = true;
 
     // 1. Load declarative blueprints from disk
     this.registry.reloadFromDir();
 
     // 2. Ensure Root SuperAgent exists
     let root = this.store.getAgent(this.rootAgentId);
+    const rootBp = this.registry.get("root-superagent");
+    assertClaudeModelAllowed({ spec: root ? root.model : rootBp?.model });
+    assertClaudeModelAllowed({ spec: this.store.getKv<string>("defaultModel") });
+    this.started = true;
     if (!root) {
-      const rootBp = this.registry.get("root-superagent");
       const now = nowIso();
       root = {
         id: this.rootAgentId,
@@ -737,6 +742,8 @@ export class SuperAgentOrchestrator implements ToolHost {
     const fullPrompt = `${node.systemPrompt}\n\n${envBanner}`;
     const cwd = node.workspace?.workingDir ?? process.cwd();
 
+    assertClaudeEnvironmentAllowed();
+    assertClaudeModelAllowed({ spec: node.model });
     const adapter = await this.adapterFactory.create({
       node,
       systemPrompt: fullPrompt,
@@ -1207,6 +1214,15 @@ export class SuperAgentOrchestrator implements ToolHost {
   // =========================================================================
 
   async spawnAgent(parentId: string, req: SpawnAgentRequest): Promise<SpawnAgentResult> {
+    const spec = req.model ?? (req.blueprintId ? this.registry.get(req.blueprintId)?.model : undefined);
+    try {
+      assertClaudeEnvironmentAllowed();
+      assertClaudeModelAllowed({ spec });
+      if (spec) await this.adapterFactory.validateModel?.(spec);
+    } catch (error) {
+      if (error instanceof ClaudeExclusionError) return { ok: false, error: error.message };
+      throw error;
+    }
     if (req.idempotencyKey === undefined) return this.spawnAgentOnce(parentId, req);
     const key = eventKey("spawn", parentId, req.idempotencyKey);
     const saved = this.getSpawnResult(key);

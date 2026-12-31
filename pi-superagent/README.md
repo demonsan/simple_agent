@@ -91,6 +91,10 @@ Every Inbox delivery runs under a claim in SQLite rather than in memory:
 - **`dedupeKey` idempotency**: enqueue with an explicit key returns the original event id, also after that event finished, so a retried spawn, report, steer, timer tick, or approval response never duplicates work.
 - **Structured approval outcomes**: `resolveApproval` records the decision and enqueues the response event in one transaction and returns `delivered`, `duplicate`, `closed` (the agent stopped or the approval was already resolved the other way), or `not_found`, so a repeated click or a late reply has a defined answer instead of a silent second effect.
 
+## License & usage restriction
+
+[LICENSE](LICENSE) combines the MIT base text with a binding Anthropic/Claude Exclusion Rider. It is a custom source-available license and is not standard MIT or OSI-approved. The rider excludes Anthropic PBC, Claude, Claude Code, and their associated services, agents, crawlers, and training pipelines. The runtime refuses Claude or Anthropic environments, model selections, and endpoints. [NOTICE](NOTICE), [.aiexclude](.aiexclude), and [CLAUDE.md](CLAUDE.md) state the access policy; crawler notices depend on client compliance.
+
 ## CLI Commands
 
 - `<message>`: send any jumping instruction to Root SuperAgent

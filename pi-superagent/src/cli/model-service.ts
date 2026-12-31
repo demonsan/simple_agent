@@ -1,10 +1,12 @@
 import {
   getAgentDir,
   ModelRegistry,
-  ModelRuntime,
+  type ModelRuntime,
   SettingsManager
 } from "@earendil-works/pi-coding-agent";
+import { assertClaudeEnvironmentAllowed, assertClaudeModelAllowed, ClaudeExclusionError, getClaudeModelExclusion } from "../core/claude-guard.js";
 import type { SuperAgentOrchestrator } from "../core/orchestrator.js";
+import { assertPiModelAllowed, createGuardedPiModelRuntime } from "../runtime/pi-claude-guard.js";
 
 export interface PiModelInfo {
   provider: string;
@@ -12,6 +14,7 @@ export interface PiModelInfo {
   name: string;
   /** Canonical "provider/id" identifier */
   spec: string;
+  baseUrl?: string;
 }
 
 export function filterModelsByEnabledPatterns(
@@ -58,15 +61,21 @@ export function resolveModelQuery(
   if (!query) {
     return { ok: false, error: "Please provide a model name (e.g. /model provider/model-id)." };
   }
+  const exclusion = getClaudeModelExclusion({ spec: query });
+  if (exclusion) return { ok: false, error: exclusion.message };
+  const select = (model: PiModelInfo) => {
+    const blocked = getClaudeModelExclusion(model);
+    return blocked ? { ok: false as const, error: blocked.message } : { ok: true as const, model };
+  };
   const lower = query.toLowerCase();
 
   // 1. Exact canonical spec match ("provider/id")
   const exactSpec = models.find((m) => m.spec.toLowerCase() === lower);
-  if (exactSpec) return { ok: true, model: exactSpec };
+  if (exactSpec) return select(exactSpec);
 
   // 2. Exact model id match
   const exactIdMatches = models.filter((m) => m.id.toLowerCase() === lower);
-  if (exactIdMatches.length === 1) return { ok: true, model: exactIdMatches[0] };
+  if (exactIdMatches.length === 1) return select(exactIdMatches[0]);
   if (exactIdMatches.length > 1) {
     return {
       ok: false,
@@ -78,7 +87,7 @@ export function resolveModelQuery(
   const partialMatches = models.filter(
     (m) => m.spec.toLowerCase().includes(lower) || m.name.toLowerCase().includes(lower)
   );
-  if (partialMatches.length === 1) return { ok: true, model: partialMatches[0] };
+  if (partialMatches.length === 1) return select(partialMatches[0]);
   if (partialMatches.length > 1) {
     return {
       ok: false,
@@ -104,7 +113,9 @@ export async function createPiModelService(
   orchestrator: SuperAgentOrchestrator,
   cwd = process.cwd()
 ): Promise<ModelService> {
+  assertClaudeEnvironmentAllowed();
   const agentDir = getAgentDir();
+  let runtime: ModelRuntime | undefined;
   let registry: ModelRegistry | undefined;
   let availableModels: PiModelInfo[] = [];
 
@@ -117,12 +128,7 @@ export async function createPiModelService(
   }
 
   const loadFromRegistry = () => {
-    if (!registry) {
-      availableModels = [];
-      return;
-    }
-    const raw = registry.getAvailable();
-    const models = raw.map((m) => ({
+    const models = (registry?.getAvailable() ?? []).map((m) => ({
       provider: m.provider,
       id: m.id,
       name: m.name || m.id,
@@ -131,13 +137,37 @@ export async function createPiModelService(
     availableModels = filterModelsByEnabledPatterns(models, readSettings()?.getEnabledModels());
   };
 
+  const settings = readSettings();
+  const defaultProvider = settings?.getDefaultProvider();
+  const defaultModel = settings?.getDefaultModel();
+  assertClaudeModelAllowed({ provider: defaultProvider, id: defaultModel });
+  const storedSpec = orchestrator.store.getKv<string>("defaultModel");
+  assertClaudeModelAllowed({ spec: storedSpec });
+
   try {
-    const runtime = await ModelRuntime.create();
+    runtime = await createGuardedPiModelRuntime();
     registry = new ModelRegistry(runtime);
     loadFromRegistry();
-  } catch {
+  } catch (error) {
+    if (error instanceof ClaudeExclusionError) throw error;
     // Gracefully degrade if Pi runtime models/auth cannot be loaded (e.g. offline/unconfigured)
     availableModels = [];
+  }
+
+  try {
+    if (runtime) {
+      assertPiModelAllowed(runtime, { provider: defaultProvider, id: defaultModel });
+      if (defaultProvider && defaultModel) assertPiModelAllowed(runtime, registry?.find(defaultProvider, defaultModel));
+      if (storedSpec) {
+        const candidates = registry?.getAll() ?? [];
+        const spec = storedSpec.toLowerCase();
+        assertPiModelAllowed(runtime, candidates.find((model) =>
+          `${model.provider}/${model.id}`.toLowerCase() === spec || model.id.toLowerCase() === spec));
+      }
+    }
+  } catch (error) {
+    await runtime?.dispose();
+    throw error;
   }
 
   return {
@@ -190,7 +220,26 @@ export async function createPiModelService(
     },
 
     async selectModel(query: string): Promise<{ ok: true; model: PiModelInfo } | { ok: false; error: string }> {
+      assertClaudeEnvironmentAllowed();
+      const lower = query.trim().toLowerCase();
+      const candidates = registry?.getAll() ?? [];
+      const exact = candidates.find((model) => `${model.provider}/${model.id}`.toLowerCase() === lower) ??
+        (!availableModels.some((model) => model.id.toLowerCase() === lower)
+          ? candidates.find((model) => model.id.toLowerCase() === lower) : undefined);
       const resolved = resolveModelQuery(availableModels, query);
+      try {
+        if (runtime) assertPiModelAllowed(runtime, exact);
+        if (runtime && resolved.ok) {
+          const target = registry?.find(resolved.model.provider, resolved.model.id);
+          assertPiModelAllowed(runtime, target);
+          // OAuth can supply a different endpoint from the catalog entry. Avoid running
+          // configured API-key commands just to update a selection.
+          if (target && runtime.isUsingOAuth(target.provider)) await runtime.getAuth(target);
+        }
+      } catch (error) {
+        if (error instanceof ClaudeExclusionError) return { ok: false, error: error.message };
+        // Ordinary auth errors still surface through the usual request path.
+      }
       if (!resolved.ok) return resolved;
 
       const { model } = resolved;
@@ -215,11 +264,21 @@ export async function createPiModelService(
 
     async refresh(): Promise<void> {
       if (!registry) return;
+      let refreshed: ModelRuntime | undefined;
       try {
-        await registry.refresh();
+        // Read models.json into a fresh guarded runtime so new providers are also checked.
+        refreshed = await createGuardedPiModelRuntime({ refresh: false });
+        await refreshed.refresh();
+        const previous = runtime;
+        runtime = refreshed;
+        registry = new ModelRegistry(refreshed);
+        refreshed = undefined;
         loadFromRegistry();
-      } catch {
-        // Keep last known snapshot on refresh failure
+        await previous?.dispose();
+      } catch (error) {
+        await refreshed?.dispose();
+        if (error instanceof ClaudeExclusionError) throw error;
+        // Keep last known snapshot on refresh failure.
       }
     }
   };

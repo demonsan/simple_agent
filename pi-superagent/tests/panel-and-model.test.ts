@@ -144,9 +144,9 @@ describe("Ctrl+P Task Panel sorting, badges, and header summary", () => {
 
 describe("resolveNodeModel (per-agent model override)", () => {
   const availableModels: ModelCandidate[] = [
-    { provider: "amd-gateway", id: "Claude-Opus-5-5", name: "Claude Opus 5.5" },
-    { provider: "amd-gateway", id: "Claude-Sonnet-5-5", name: "Claude Sonnet 5.5" },
-    { provider: "openrouter", id: "anthropic/claude-3.7-sonnet", name: "Claude 3.7 Sonnet" }
+    { provider: "amd-gateway", id: "Kimi-K2-5", name: "Kimi K2.5" },
+    { provider: "amd-gateway", id: "Kimi-K2-6", name: "Kimi K2.6" },
+    { provider: "openrouter", id: "deepseek/deepseek-v4", name: "DeepSeek v4" }
   ];
   const allModels: ModelCandidate[] = [
     ...availableModels,
@@ -177,21 +177,21 @@ describe("resolveNodeModel (per-agent model override)", () => {
   });
 
   it("resolves exact and case-insensitive provider/id specs from configured providers", () => {
-    expect(resolveNodeModel("amd-gateway/Claude-Opus-5-5", lookup)).toEqual(availableModels[0]);
-    expect(resolveNodeModel("AMD-GATEWAY/claude-sonnet-5-5", lookup)).toEqual(availableModels[1]);
+    expect(resolveNodeModel("amd-gateway/Kimi-K2-5", lookup)).toEqual(availableModels[0]);
+    expect(resolveNodeModel("AMD-GATEWAY/kimi-k2-6", lookup)).toEqual(availableModels[1]);
   });
 
   it("resolves by model id alone across available models and NEVER falls back to unconfigured providers like azure", () => {
-    expect(resolveNodeModel("Claude-Sonnet-5-5", lookup)).toEqual(availableModels[1]);
-    expect(resolveNodeModel("claude-opus-5-5", lookup)).toEqual(availableModels[0]);
+    expect(resolveNodeModel("Kimi-K2-6", lookup)).toEqual(availableModels[1]);
+    expect(resolveNodeModel("kimi-k2-5", lookup)).toEqual(availableModels[0]);
     expect(resolveNodeModel("gpt-5.5", lookup)).toBeUndefined();
     expect(resolveNodeModel("azure/gpt-5.5", lookup)).toBeUndefined();
     expect(resolveNodeModel("gpt-4.1", lookup)).toBeUndefined();
   });
 
   it("handles model IDs that contain a slash", () => {
-    expect(resolveNodeModel("openrouter/anthropic/claude-3.7-sonnet", lookup)).toEqual(availableModels[2]);
-    expect(resolveNodeModel("anthropic/claude-3.7-sonnet", lookup)).toEqual(availableModels[2]);
+    expect(resolveNodeModel("openrouter/deepseek/deepseek-v4", lookup)).toEqual(availableModels[2]);
+    expect(resolveNodeModel("deepseek/deepseek-v4", lookup)).toEqual(availableModels[2]);
   });
 
   it("returns undefined gracefully when model is not found", () => {

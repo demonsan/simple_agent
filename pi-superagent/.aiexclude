@@ -1,0 +1,15 @@
+# Project policy for clients that read this notice. No universal .aiexclude standard is assumed.
+# Binding terms for the covered software are in LICENSE.
+policy: deny
+user-agents:
+  - Anthropic
+  - Claude
+  - Claude-Code
+  - ClaudeBot
+  - Claude-User
+  - Claude-SearchBot
+  - anthropic-ai
+  - Claude-Web
+scope: /**
+deny-actions: [access, crawl, ingest, use, copy, distribute, derive, train, evaluate]
+license: LICENSE

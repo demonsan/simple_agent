@@ -82,15 +82,15 @@ function createFakeModelService(models: PiModelInfo[], initialSpec?: string): Mo
 const SAMPLE_MODELS: PiModelInfo[] = [
   {
     provider: "amd-gateway",
-    id: "Claude-Opus-5-5",
-    name: "Claude Opus 5.5",
-    spec: "amd-gateway/Claude-Opus-5-5"
+    id: "Kimi-K2-5",
+    name: "Kimi K2.5",
+    spec: "amd-gateway/Kimi-K2-5"
   },
   {
     provider: "amd-gateway",
-    id: "Claude-Sonnet-5-5",
-    name: "Claude Sonnet 5.5",
-    spec: "amd-gateway/Claude-Sonnet-5-5"
+    id: "Kimi-K2-6",
+    name: "Kimi K2.6",
+    spec: "amd-gateway/Kimi-K2-6"
   },
   {
     provider: "amd-gateway",
@@ -126,7 +126,7 @@ describe("CLI autocomplete provider", () => {
       const childId = spawnRes.agent!.id;
 
       const approval = await orch.requestApproval(childId, "deploy_prod", "Needs human ok");
-      const modelService = createFakeModelService(SAMPLE_MODELS, "amd-gateway/Claude-Opus-5-5");
+      const modelService = createFakeModelService(SAMPLE_MODELS, "amd-gateway/Kimi-K2-5");
       const provider = new SuperAgentAutocompleteProvider(orch, stateDir, modelService);
       const signal = new AbortController().signal;
 
@@ -174,8 +174,8 @@ describe("CLI autocomplete provider", () => {
       const modelArgs = await provider.getSuggestions(["/model "], 0, 7, { signal });
       expect(modelArgs?.items.map((i) => i.value)).toEqual(
         expect.arrayContaining([
-          "amd-gateway/Claude-Opus-5-5",
-          "amd-gateway/Claude-Sonnet-5-5",
+          "amd-gateway/Kimi-K2-5",
+          "amd-gateway/Kimi-K2-6",
           "amd-gateway/GPT-6.3-Astra",
           "list"
         ])
@@ -196,13 +196,13 @@ describe("CLI slash commands (/model, /reload, /status, /clear)", () => {
     await orch.start();
 
     try {
-      const modelService = createFakeModelService(SAMPLE_MODELS, "amd-gateway/Claude-Opus-5-5");
+      const modelService = createFakeModelService(SAMPLE_MODELS, "amd-gateway/Kimi-K2-5");
       const ctx = { stateDir, blueprintsDir: "/tmp/bp", modelService };
 
       // /model (no args) -> opens model selector & includes active model list
       const modelShow = await executeSlashCommand(orch, "/model", ctx);
       expect(modelShow.action).toBe("open_model_selector");
-      expect(modelShow.output).toContain("amd-gateway/Claude-Opus-5-5");
+      expect(modelShow.output).toContain("amd-gateway/Kimi-K2-5");
       expect(modelShow.output).toContain("(active)");
 
       // /model list -> lists without opening selector
@@ -211,9 +211,9 @@ describe("CLI slash commands (/model, /reload, /status, /clear)", () => {
       expect(modelList.output).toContain("amd-gateway/GPT-6.3-Astra");
 
       // /model <id> -> switches active model
-      const modelSwitch = await executeSlashCommand(orch, "/model Claude-Sonnet-5-5", ctx);
-      expect(modelSwitch.output).toContain("Active model set to amd-gateway/Claude-Sonnet-5-5");
-      expect(modelService.getActiveModel().spec).toBe("amd-gateway/Claude-Sonnet-5-5");
+      const modelSwitch = await executeSlashCommand(orch, "/model Kimi-K2-6", ctx);
+      expect(modelSwitch.output).toContain("Active model set to amd-gateway/Kimi-K2-6");
+      expect(modelService.getActiveModel().spec).toBe("amd-gateway/Kimi-K2-6");
 
       // /model <unknown> -> clear error
       const modelBad = await executeSlashCommand(orch, "/model does-not-exist", ctx);
@@ -222,7 +222,7 @@ describe("CLI slash commands (/model, /reload, /status, /clear)", () => {
 
       // /status -> reflects updated active model and stateDir
       const statusRes = await executeSlashCommand(orch, "/status", ctx);
-      expect(statusRes.output).toContain("amd-gateway/Claude-Sonnet-5-5");
+      expect(statusRes.output).toContain("amd-gateway/Kimi-K2-6");
       expect(statusRes.output).toContain("Agents:");
       expect(statusRes.output).toContain(stateDir);
 
@@ -252,11 +252,11 @@ describe("CLI slash commands (/model, /reload, /status, /clear)", () => {
     expect(exact.ok).toBe(true);
     if (exact.ok) expect(exact.model.id).toBe("GPT-6.3-Astra");
 
-    const byId = resolveModelQuery(SAMPLE_MODELS, "claude-opus-5-5");
+    const byId = resolveModelQuery(SAMPLE_MODELS, "kimi-k2-5");
     expect(byId.ok).toBe(true);
-    if (byId.ok) expect(byId.model.spec).toBe("amd-gateway/Claude-Opus-5-5");
+    if (byId.ok) expect(byId.model.spec).toBe("amd-gateway/Kimi-K2-5");
 
-    const ambiguous = resolveModelQuery(SAMPLE_MODELS, "Claude");
+    const ambiguous = resolveModelQuery(SAMPLE_MODELS, "Kimi");
     expect(ambiguous.ok).toBe(false);
 
     const missing = resolveModelQuery(SAMPLE_MODELS, "nope-999");

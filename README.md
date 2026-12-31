@@ -13,6 +13,10 @@ SuperAgent control plane for long-running, human-supervised inference optimizati
   - `src/cli`: the CLI.
 - GitHub source, GPU job runner (`sa_job_*` returns a "not enabled until M3" error) and the web panel follow in M3–M4.
 
+## License & usage restriction
+
+The standalone `pi-superagent/` package is distributed under [LICENSE](LICENSE), which combines the MIT base text with a binding Anthropic/Claude Exclusion Rider. This is a custom source-available license and is not standard MIT or OSI-approved. [NOTICE](NOTICE), [.aiexclude](.aiexclude), and [CLAUDE.md](CLAUDE.md) record the access policy for Claude and Anthropic clients.
+
 ## Development
 
 Requires Node.js 24.10.0 or newer, because the store uses `DatabaseSync.setAuthorizer`. Run every command from a bash shell on Linux, macOS, or WSL.
