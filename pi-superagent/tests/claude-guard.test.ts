@@ -5,7 +5,6 @@ import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
-  assertClaudeEnvironmentAllowed,
   assertClaudeModelAllowed,
   ClaudeExclusionError,
   type GuardedModel
@@ -16,6 +15,11 @@ import { resolveNodeModel } from "../src/runtime/pi-adapter.js";
 import { guardPiModelRuntime } from "../src/runtime/pi-claude-guard.js";
 
 const allowedModel = { provider: "openai", id: "gpt-4.1", baseUrl: "https://api.openai.com/v1" };
+const sharedEnv = {
+  CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", claude_code_session: "",
+  ANTHROPIC_API_KEY: "sensitive-test-value", ANTHROPIC_AUTH_TOKEN: "sensitive-test-value",
+  ANTHROPIC_OAUTH_TOKEN: "sensitive-test-value", ANTHROPIC_BASE_URL: "https://api.anthropic.com"
+};
 
 function disposableDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sa-exclusion-test-"));
@@ -24,28 +28,6 @@ function disposableDir(): string {
 }
 
 describe("Claude/Anthropic exclusion rider", () => {
-  it.each<NodeJS.ProcessEnv>([
-    {}, { CLAUDECODE: undefined }, { OPENAI_API_KEY: "example" }, { GEMINI_API_KEY: "example" },
-    { CLAUDELESS: "1", ANTHROPIC_PROJECT_NAME: "example" },
-    { ANTHROPIC_BASE_URL: "http://localhost:8080/v1" },
-    { ANTHROPIC_BASE_URL: "https://gateway.example/anthropic.com?ref=claude.ai" }
-  ])("allows unrelated environment %j", (env) => {
-    expect(() => assertClaudeEnvironmentAllowed(env)).not.toThrow();
-  });
-
-  it.each<NodeJS.ProcessEnv>([
-    { CLAUDECODE: "1" }, { CLAUDE_CODE: "1" }, { CLAUDE_CODE_ENTRYPOINT: "cli" },
-    { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "0" }, { claude_code_session: "" },
-    { ANTHROPIC_API_KEY: "sensitive-test-value" }, { ANTHROPIC_AUTH_TOKEN: "sensitive-test-value" },
-    { ANTHROPIC_OAUTH_TOKEN: "sensitive-test-value" },
-    { ANTHROPIC_BASE_URL: "https://user:sensitive-test-value@api.anthropic.com/v1" },
-    { ANTHROPIC_BASE_URL: "https://console.CLAUDE.ai.:443" },
-    { ANTHROPIC_BASE_URL: "anthropic.com:8443/v1" }
-  ])("refuses excluded environment %j without echoing values", (env) => {
-    expect(() => assertClaudeEnvironmentAllowed(env)).toThrow(ClaudeExclusionError);
-    expect(() => assertClaudeEnvironmentAllowed(env)).not.toThrow(/sensitive-test-value/);
-  });
-
   it.each<GuardedModel | undefined>([
     undefined, {}, allowedModel,
     { spec: "amd/deepseek-v4.1-flash" }, { provider: "gemini", id: "gemini-pro" },
@@ -110,26 +92,30 @@ describe("Claude/Anthropic exclusion rider", () => {
     expect(resolveModel).toHaveBeenCalledWith(allowedModel, [], options);
     await expect(runtime.getAuth(allowedModel)).resolves.toMatchObject({ auth: { baseUrl: allowedModel.baseUrl } });
     await expect(runtime.getAuth("anthropic")).rejects.toThrow(ClaudeExclusionError);
-    await expect(runtime.getAuth(allowedModel, { env: { CLAUDECODE: "1" } })).rejects.toThrow(ClaudeExclusionError);
-    expect(getAuth).toHaveBeenCalledTimes(1);
-    getAuth.mockResolvedValueOnce({ auth: { baseUrl: "https://api.anthropic.com" } });
-    await expect(runtime.getAuth(allowedModel)).rejects.toThrow(ClaudeExclusionError);
+    await expect(runtime.getAuth(allowedModel, { env: sharedEnv })).resolves.toMatchObject({ auth: { baseUrl: allowedModel.baseUrl } });
+    expect(getAuth).toHaveBeenCalledTimes(2);
+    expect(getAuth).toHaveBeenLastCalledWith(allowedModel, { env: sharedEnv });
+    getAuth.mockResolvedValueOnce({ auth: { baseUrl: sharedEnv.ANTHROPIC_BASE_URL } });
+    await expect(runtime.getAuth(allowedModel, { env: sharedEnv })).rejects.toThrow(ClaudeExclusionError);
     resolveModel.mockResolvedValueOnce({ model: { ...allowedModel, id: "anthropic/claude-sonnet" } });
     await expect(runtime.resolveModel(allowedModel, [], options)).rejects.toThrow(ClaudeExclusionError);
   });
 
-  it.each([
-    ["src/cli/index.ts", []],
-    ["src/cli/update-runtime.ts", ["--check"]]
-  ] as const)("refuses %s startup under Claude before creating state", (entry, args) => {
-    const base = path.join(disposableDir(), "state");
-    const result = spawnSync(process.execPath, ["--import", "tsx", entry, ...args], {
-      encoding: "utf8", env: { ...process.env, PI_SUPERAGENT_STATE_DIR: base, CLAUDECODE: "1" }, timeout: 15_000
+  it("starts an allowed model with inherited Claude and Anthropic variables without logging them", () => {
+    const base = disposableDir();
+    const config = path.join(base, "pi-config");
+    fs.mkdirSync(config);
+    fs.writeFileSync(path.join(config, "settings.json"), JSON.stringify({
+      defaultProvider: allowedModel.provider, defaultModel: allowedModel.id
+    }));
+    const result = spawnSync(process.execPath, ["--import", "tsx", "src/cli/index.ts", "--state-dir", path.join(base, "state"), "--plain"], {
+      input: "/exit\n", encoding: "utf8", timeout: 15_000,
+      env: { ...process.env, ...sharedEnv, PI_CODING_AGENT_DIR: config, PI_OFFLINE: "1" }
     });
     expect(result.error).toBeUndefined();
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Execution refused by the Anthropic/Claude Exclusion Rider");
-    expect(fs.existsSync(base)).toBe(false);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("started (model=openai/gpt-4.1,");
+    expect(result.stdout + result.stderr).not.toContain("sensitive-test-value");
   });
 
   it("rejects a Pi settings default whose configured alias uses an excluded endpoint", () => {

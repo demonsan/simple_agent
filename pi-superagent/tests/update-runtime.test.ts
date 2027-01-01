@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { parseUpdateArgs, runRuntimeUpdate } from "../src/cli/update-runtime.js";
 
 const codingAgent = "@earendil-works/pi-coding-agent";
@@ -26,7 +26,10 @@ describe("pi-superagent update", () => {
     expect(io.installAndTypecheck).not.toHaveBeenCalled();
   });
 
-  it("formats current and latest versions without running the install", () => {
+  it("checks versions without installing even with inherited Claude variables", () => {
+    vi.stubEnv("CLAUDECODE", "1");
+    vi.stubEnv("ANTHROPIC_API_KEY", "test-value");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const io = mockUpdateIO();
     runRuntimeUpdate(["--check"], io);
     expect(io.installAndTypecheck).not.toHaveBeenCalled();

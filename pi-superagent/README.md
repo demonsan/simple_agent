@@ -93,7 +93,7 @@ Every Inbox delivery runs under a claim in SQLite rather than in memory:
 
 ## License & usage restriction
 
-[LICENSE](LICENSE) combines the MIT base text with a binding Anthropic/Claude Exclusion Rider. It is a custom source-available license and is not standard MIT or OSI-approved. The rider excludes Anthropic PBC, Claude, Claude Code, and their associated services, agents, crawlers, and training pipelines. The runtime refuses Claude or Anthropic environments, model selections, and endpoints. [NOTICE](NOTICE), [.aiexclude](.aiexclude), and [CLAUDE.md](CLAUDE.md) state the access policy; crawler notices depend on client compliance.
+[LICENSE](LICENSE) combines the MIT base text with a binding Anthropic/Claude Exclusion Rider. It is a custom source-available license and is not standard MIT or OSI-approved. The rider excludes Anthropic PBC, Claude, Claude Code, and their associated services, agents, crawlers, and training pipelines. The runtime rejects Claude or Anthropic providers, models, and endpoints. The presence of `CLAUDE*` or `ANTHROPIC*` environment variables alone does not prevent startup or use of other models. [NOTICE](NOTICE), [.aiexclude](.aiexclude), and [CLAUDE.md](CLAUDE.md) state the access policy; crawler notices depend on client compliance.
 
 ## CLI Commands
 

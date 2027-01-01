@@ -15,7 +15,7 @@ import {
   type AgentSession
 } from "@earendil-works/pi-coding-agent";
 import { TransientSessionError } from "./turn-timeout.js";
-import { assertClaudeEnvironmentAllowed, assertClaudeModelAllowed, ClaudeExclusionError, type GuardedModel } from "../core/claude-guard.js";
+import { assertClaudeModelAllowed, ClaudeExclusionError, type GuardedModel } from "../core/claude-guard.js";
 import { assertPiModelAllowed, createGuardedPiModelRuntime } from "./pi-claude-guard.js";
 import type {
   AgentSessionAdapter,
@@ -387,7 +387,6 @@ export class PiAgentSessionAdapter implements AgentSessionAdapter {
 
 export class PiSessionAdapterFactory implements SessionAdapterFactory {
   async validateModel(spec: string): Promise<void> {
-    assertClaudeEnvironmentAllowed();
     assertClaudeModelAllowed({ spec });
     const runtime = await createGuardedPiModelRuntime({ refresh: false }).catch((error: unknown) => {
       if (error instanceof ClaudeExclusionError) throw error;
@@ -402,7 +401,6 @@ export class PiSessionAdapterFactory implements SessionAdapterFactory {
   }
 
   async create(ctx: CreateAdapterContext): Promise<AgentSessionAdapter> {
-    assertClaudeEnvironmentAllowed();
     assertClaudeModelAllowed({ spec: ctx.node.model });
     const settingsManager = SettingsManager.create(ctx.cwd);
     const provider = settingsManager.getDefaultProvider();

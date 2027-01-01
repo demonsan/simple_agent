@@ -4,7 +4,6 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { OutboxMessage } from "../core/model.js";
-import { assertClaudeEnvironmentAllowed } from "../core/claude-guard.js";
 import { SuperAgentOrchestrator } from "../core/orchestrator.js";
 import { readMemorySyncConfig } from "../memory/git-sync.js";
 import { PiSessionAdapterFactory } from "../runtime/pi-adapter.js";
@@ -168,7 +167,6 @@ export async function runCli(
   argv: string[],
   dependencies: { adapterFactory?: SessionAdapterFactory; createModelService?: typeof createPiModelService } = {}
 ): Promise<void> {
-  assertClaudeEnvironmentAllowed();
   const opts = parseCliArgs(argv);
   const manager = new SessionManager(opts.baseDir);
   const lease = manager.select(opts.selection, opts.handoffToken);

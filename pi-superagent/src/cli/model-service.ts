@@ -4,7 +4,7 @@ import {
   type ModelRuntime,
   SettingsManager
 } from "@earendil-works/pi-coding-agent";
-import { assertClaudeEnvironmentAllowed, assertClaudeModelAllowed, ClaudeExclusionError, getClaudeModelExclusion } from "../core/claude-guard.js";
+import { assertClaudeModelAllowed, ClaudeExclusionError, getClaudeModelExclusion } from "../core/claude-guard.js";
 import type { SuperAgentOrchestrator } from "../core/orchestrator.js";
 import { assertPiModelAllowed, createGuardedPiModelRuntime } from "../runtime/pi-claude-guard.js";
 
@@ -113,7 +113,6 @@ export async function createPiModelService(
   orchestrator: SuperAgentOrchestrator,
   cwd = process.cwd()
 ): Promise<ModelService> {
-  assertClaudeEnvironmentAllowed();
   const agentDir = getAgentDir();
   let runtime: ModelRuntime | undefined;
   let registry: ModelRegistry | undefined;
@@ -220,7 +219,6 @@ export async function createPiModelService(
     },
 
     async selectModel(query: string): Promise<{ ok: true; model: PiModelInfo } | { ok: false; error: string }> {
-      assertClaudeEnvironmentAllowed();
       const lower = query.trim().toLowerCase();
       const candidates = registry?.getAll() ?? [];
       const exact = candidates.find((model) => `${model.provider}/${model.id}`.toLowerCase() === lower) ??

@@ -1,5 +1,5 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { assertClaudeEnvironmentAllowed, assertClaudeModelAllowed, getClaudeModelExclusion, type GuardedModel } from "../core/claude-guard.js";
+import { assertClaudeModelAllowed, getClaudeModelExclusion, type GuardedModel } from "../core/claude-guard.js";
 
 function providerTarget(runtime: ModelRuntime, provider: string): GuardedModel {
   return { provider, baseUrl: runtime.getProvider(provider)?.baseUrl };
@@ -11,7 +11,6 @@ export function assertPiModelAllowed(runtime: ModelRuntime, model: GuardedModel 
 }
 
 export async function createGuardedPiModelRuntime({ refresh = true } = {}): Promise<ModelRuntime> {
-  assertClaudeEnvironmentAllowed();
   // Install the policy before any authenticated catalog discovery.
   const runtime = await ModelRuntime.create({ refreshOnCreate: false });
   guardPiModelRuntime(runtime);
@@ -35,7 +34,6 @@ export function guardPiModelRuntime(runtime: ModelRuntime): void {
 
   const refresh = runtime.refresh.bind(runtime);
   runtime.refresh = async (options = {}) => {
-    assertClaudeEnvironmentAllowed();
     const providers = options.providers ?? runtime.getProviders().map(({ id }) => id);
     for (const id of providers) assertClaudeModelAllowed(providerTarget(runtime, id));
     return refresh({ ...options, providers });
@@ -53,7 +51,6 @@ export function guardPiModelRuntime(runtime: ModelRuntime): void {
   };
   const resolveModel = runtime.resolveModel.bind(runtime);
   runtime.resolveModel = async (...args) => {
-    assertClaudeEnvironmentAllowed();
     assertPiModelAllowed(runtime, args[0]);
     const route = await resolveModel(...args);
     assertPiModelAllowed(runtime, route.model);
@@ -65,8 +62,7 @@ export function guardPiModelRuntime(runtime: ModelRuntime): void {
     model: string | Parameters<ModelRuntime["getAuth"]>[0],
     options?: Parameters<ModelRuntime["getAuth"]>[1]
   ) => {
-    assertClaudeEnvironmentAllowed();
-    if (options?.env) assertClaudeEnvironmentAllowed(options.env);
+    // Environment variables can belong to unrelated tools. Check the actual target instead.
     assertPiModelAllowed(runtime, typeof model === "string" ? { provider: model } : model);
     const result = typeof model === "string" ? await getAuth(model, options) : await getAuth(model, options);
     assertClaudeModelAllowed({ baseUrl: result?.auth.baseUrl });

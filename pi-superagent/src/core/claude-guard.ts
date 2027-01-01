@@ -19,19 +19,6 @@ function isExcludedEndpoint(endpoint: string | undefined): boolean {
   return hostname !== undefined && excludedDomains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
 }
 
-export function assertClaudeEnvironmentAllowed(env: NodeJS.ProcessEnv = process.env): void {
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) continue;
-    const name = key.toUpperCase();
-    if (name === "CLAUDECODE" || name.startsWith("CLAUDE_CODE") ||
-      name === "ANTHROPIC_API_KEY" || name === "ANTHROPIC_AUTH_TOKEN" || name === "ANTHROPIC_OAUTH_TOKEN" ||
-      (name === "ANTHROPIC_BASE_URL" && isExcludedEndpoint(value))) {
-      // Never include values, or even a caller-controlled variable name, in the error.
-      throw new ClaudeExclusionError("host environment identifies Claude or Anthropic");
-    }
-  }
-}
-
 export interface GuardedModel {
   provider?: string;
   id?: string;
